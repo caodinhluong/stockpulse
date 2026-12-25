@@ -11,16 +11,23 @@ from typing import Any, Dict, Iterator, List
 import psycopg
 from psycopg.rows import dict_row
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://stockpulse:stockpulse_dev@localhost:5441/stockpulse",
-)
-AUTO_SEED = os.getenv("AUTO_SEED", "true").lower() == "true"
+from app.engine.auth import hash_password
+
+
+def get_database_url() -> str:
+    return os.getenv(
+        "DATABASE_URL",
+        "postgresql://stockpulse:stockpulse_dev@localhost:5441/stockpulse",
+    )
+
+
+def auto_seed_enabled() -> bool:
+    return os.getenv("AUTO_SEED", "true").lower() == "true"
 
 
 @contextmanager
 def get_conn() -> Iterator[psycopg.Connection]:
-    conn = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+    conn = psycopg.connect(get_database_url(), row_factory=dict_row)
     try:
         yield conn
         conn.commit()
@@ -31,11 +38,105 @@ def get_conn() -> Iterator[psycopg.Connection]:
         conn.close()
 
 
+SCHEMA_DDL = """
+CREATE SEQUENCE IF NOT EXISTS po_code_seq START WITH 1000 INCREMENT BY 1;
+
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    full_name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('VIEWER', 'PLANNER', 'SUPPLY_ADMIN')),
+    password_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS skus (
+    id SERIAL PRIMARY KEY,
+    sku_code TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    supplier_name TEXT NOT NULL,
+    unit_cost_vnd BIGINT NOT NULL,
+    unit_price_vnd BIGINT NOT NULL,
+    on_hand_qty INT NOT NULL DEFAULT 0 CHECK (on_hand_qty >= 0),
+    on_order_qty INT NOT NULL DEFAULT 0 CHECK (on_order_qty >= 0),
+    moq INT NOT NULL DEFAULT 10,
+    lead_time_days REAL NOT NULL DEFAULT 7.0,
+    lead_time_std_days REAL NOT NULL DEFAULT 1.5,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sales_daily (
+    sale_date DATE NOT NULL,
+    sku_id INT NOT NULL REFERENCES skus(id) ON DELETE CASCADE,
+    units_sold INT NOT NULL CHECK (units_sold >= 0),
+    PRIMARY KEY (sale_date, sku_id)
+);
+
+SELECT create_hypertable('sales_daily', 'sale_date', if_not_exists => TRUE);
+CREATE INDEX IF NOT EXISTS idx_sales_daily_sku_date ON sales_daily (sku_id, sale_date DESC);
+
+CREATE TABLE IF NOT EXISTS purchase_orders (
+    id SERIAL PRIMARY KEY,
+    po_code TEXT UNIQUE NOT NULL,
+    supplier_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'SUBMITTED' CHECK (status IN ('SUBMITTED', 'APPROVED', 'RECEIVED', 'CANCELLED')),
+    total_units INT NOT NULL DEFAULT 0,
+    total_cost_vnd BIGINT NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL,
+    approved_by TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    approved_at TIMESTAMPTZ,
+    received_at TIMESTAMPTZ,
+    cancelled_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS purchase_order_items (
+    id SERIAL PRIMARY KEY,
+    po_id INT NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+    sku_id INT NOT NULL REFERENCES skus(id) ON DELETE RESTRICT,
+    sku_code TEXT NOT NULL,
+    sku_name TEXT NOT NULL,
+    ordered_qty INT NOT NULL CHECK (ordered_qty > 0),
+    unit_cost_vnd BIGINT NOT NULL,
+    subtotal_vnd BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_po_items_po_id ON purchase_order_items(po_id);
+
+CREATE TABLE IF NOT EXISTS inventory_movements (
+    id SERIAL PRIMARY KEY,
+    sku_id INT NOT NULL REFERENCES skus(id) ON DELETE CASCADE,
+    po_id INT REFERENCES purchase_orders(id) ON DELETE SET NULL,
+    movement_type TEXT NOT NULL,
+    delta_on_hand INT NOT NULL DEFAULT 0,
+    delta_on_order INT NOT NULL DEFAULT 0,
+    actor_email TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id SERIAL PRIMARY KEY,
+    actor_email TEXT NOT NULL,
+    actor_role TEXT NOT NULL,
+    action TEXT NOT NULL,
+    entity_id TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+"""
+
+
 def init_db(retries: int = 20, delay_sec: float = 1.0) -> None:
     last_err: Exception | None = None
+    db_url = get_database_url()
     for _ in range(retries):
         try:
-            with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
+            with psycopg.connect(db_url, autocommit=True) as conn:
                 conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb;")
             break
         except Exception as exc:
@@ -44,40 +145,11 @@ def init_db(retries: int = 20, delay_sec: float = 1.0) -> None:
     else:
         raise RuntimeError(f"Could not connect to TimescaleDB: {last_err}")
 
-    ddl = """
-    CREATE TABLE IF NOT EXISTS skus (
-        id SERIAL PRIMARY KEY,
-        sku_code TEXT UNIQUE NOT NULL,
-        name TEXT NOT NULL,
-        category TEXT NOT NULL,
-        supplier_name TEXT NOT NULL,
-        unit_cost_vnd BIGINT NOT NULL,
-        unit_price_vnd BIGINT NOT NULL,
-        on_hand_qty INT NOT NULL DEFAULT 0,
-        on_order_qty INT NOT NULL DEFAULT 0,
-        moq INT NOT NULL DEFAULT 10,
-        lead_time_days REAL NOT NULL DEFAULT 7.0,
-        lead_time_std_days REAL NOT NULL DEFAULT 1.5,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-
-    CREATE TABLE IF NOT EXISTS sales_daily (
-        sale_date DATE NOT NULL,
-        sku_id INT NOT NULL REFERENCES skus(id) ON DELETE CASCADE,
-        units_sold INT NOT NULL CHECK (units_sold >= 0),
-        PRIMARY KEY (sale_date, sku_id)
-    );
-
-    SELECT create_hypertable('sales_daily', 'sale_date', if_not_exists => TRUE);
-    CREATE INDEX IF NOT EXISTS idx_sales_daily_sku_date ON sales_daily (sku_id, sale_date DESC);
-    """
-
     with get_conn() as conn:
-        conn.execute(ddl)
+        conn.execute(SCHEMA_DDL)
 
 
 SEED_SKUS: List[Dict[str, Any]] = [
-    # Class A — High revenue drivers (some imminent stockout!)
     {
         "sku_code": "SKU-EL-001",
         "name": "GaN 100W 4-Port USB-C Charger Pro",
@@ -85,7 +157,7 @@ SEED_SKUS: List[Dict[str, Any]] = [
         "supplier_name": "Shenzhen PowerCore Co.",
         "unit_cost_vnd": 420000,
         "unit_price_vnd": 790000,
-        "on_hand_qty": 165,  # ~5.5 days left vs 10d lead -> STOCKOUT_IMMINENT!
+        "on_hand_qty": 165,
         "on_order_qty": 0,
         "moq": 50,
         "lead_time_days": 10.0,
@@ -99,7 +171,7 @@ SEED_SKUS: List[Dict[str, Any]] = [
         "supplier_name": "AcoustiTech VN",
         "unit_cost_vnd": 890000,
         "unit_price_vnd": 1590000,
-        "on_hand_qty": 195,  # ~12 days left -> REORDER_NOW
+        "on_hand_qty": 195,
         "on_order_qty": 0,
         "moq": 30,
         "lead_time_days": 12.0,
@@ -113,8 +185,8 @@ SEED_SKUS: List[Dict[str, Any]] = [
         "supplier_name": "AeroPure Korea",
         "unit_cost_vnd": 1650000,
         "unit_price_vnd": 2750000,
-        "on_hand_qty": 48,  # ~6 days left vs 14d lead -> STOCKOUT_IMMINENT!
-        "on_order_qty": 0,
+        "on_hand_qty": 48,
+        "on_order_qty": 20,  # Linked to seeded SUBMITTED PO-2026-0002
         "moq": 20,
         "lead_time_days": 14.0,
         "lead_time_std_days": 3.0,
@@ -127,14 +199,13 @@ SEED_SKUS: List[Dict[str, Any]] = [
         "supplier_name": "KeyCraft Taiwan",
         "unit_cost_vnd": 1120000,
         "unit_price_vnd": 1950000,
-        "on_hand_qty": 320,  # Healthy stock
-        "on_order_qty": 40,
+        "on_hand_qty": 320,
+        "on_order_qty": 40,  # Linked to seeded APPROVED PO-2026-0001
         "moq": 25,
         "lead_time_days": 9.0,
         "lead_time_std_days": 1.5,
         "profile": ("steady_grow", 8.5, 0.01, 1.4),
     },
-    # Class B — Mid revenue, mixed volatility
     {
         "sku_code": "SKU-AC-005",
         "name": "Thunderbolt 4 Braided Cable 2m",
@@ -142,7 +213,7 @@ SEED_SKUS: List[Dict[str, Any]] = [
         "supplier_name": "Shenzhen PowerCore Co.",
         "unit_cost_vnd": 145000,
         "unit_price_vnd": 340000,
-        "on_hand_qty": 95,  # ~5 days left -> STOCKOUT_IMMINENT!
+        "on_hand_qty": 95,
         "on_order_qty": 0,
         "moq": 100,
         "lead_time_days": 8.0,
@@ -170,7 +241,7 @@ SEED_SKUS: List[Dict[str, Any]] = [
         "supplier_name": "KeyCraft Taiwan",
         "unit_cost_vnd": 380000,
         "unit_price_vnd": 720000,
-        "on_hand_qty": 92,  # REORDER_NOW
+        "on_hand_qty": 92,
         "on_order_qty": 0,
         "moq": 30,
         "lead_time_days": 10.0,
@@ -191,7 +262,6 @@ SEED_SKUS: List[Dict[str, Any]] = [
         "lead_time_std_days": 1.0,
         "profile": ("seasonal_med", 6.0, 0.0, 2.1),
     },
-    # Class C — Low velocity / intermittent / Dead-Stock Capital Traps!
     {
         "sku_code": "SKU-SP-009",
         "name": "4K Capture Card PCIe Internal (Pro)",
@@ -199,7 +269,7 @@ SEED_SKUS: List[Dict[str, Any]] = [
         "supplier_name": "StreamGear SG",
         "unit_cost_vnd": 1480000,
         "unit_price_vnd": 2150000,
-        "on_hand_qty": 85,  # ~200+ days of supply -> DEAD_STOCK_TRAP (125M VND tied up!)
+        "on_hand_qty": 85,
         "on_order_qty": 0,
         "moq": 10,
         "lead_time_days": 14.0,
@@ -213,7 +283,7 @@ SEED_SKUS: List[Dict[str, Any]] = [
         "supplier_name": "StreamGear SG",
         "unit_cost_vnd": 1150000,
         "unit_price_vnd": 1680000,
-        "on_hand_qty": 54,  # DEAD_STOCK_TRAP
+        "on_hand_qty": 54,
         "on_order_qty": 0,
         "moq": 5,
         "lead_time_days": 14.0,
@@ -227,7 +297,7 @@ SEED_SKUS: List[Dict[str, Any]] = [
         "supplier_name": "VinaMetal CNC",
         "unit_cost_vnd": 35000,
         "unit_price_vnd": 95000,
-        "on_hand_qty": 120,  # REORDER_NOW (low cost, fast C-class)
+        "on_hand_qty": 120,
         "on_order_qty": 0,
         "moq": 100,
         "lead_time_days": 5.0,
@@ -241,7 +311,7 @@ SEED_SKUS: List[Dict[str, Any]] = [
         "supplier_name": "Saigon Craft Goods",
         "unit_cost_vnd": 390000,
         "unit_price_vnd": 690000,
-        "on_hand_qty": 110,  # DEAD_STOCK_TRAP
+        "on_hand_qty": 110,
         "on_order_qty": 0,
         "moq": 20,
         "lead_time_days": 7.0,
@@ -251,11 +321,25 @@ SEED_SKUS: List[Dict[str, Any]] = [
 ]
 
 
-def seed_demo_data() -> None:
-    if not AUTO_SEED:
+def seed_demo_data(force: bool = False) -> None:
+    if not force and not auto_seed_enabled():
         return
 
     with get_conn() as conn:
+        # 1. Seed 3-tier supply chain RBAC accounts idempotently
+        u_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+        if not u_cnt or int(u_cnt["cnt"]) == 0:
+            demo_users = [
+                ("admin@stockpulse.dev", "Nguyen Hoang Nam (Supply Director / CFO)", "SUPPLY_ADMIN", hash_password("Admin@2026")),
+                ("planner@stockpulse.dev", "Tran Minh Anh (Demand Planner)", "PLANNER", hash_password("Planner@2026")),
+                ("viewer@stockpulse.dev", "Le Gia Khanh (Executive Auditor)", "VIEWER", hash_password("Viewer@2026")),
+            ]
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO users (email, full_name, role, password_hash) VALUES (%s, %s, %s, %s)",
+                    demo_users,
+                )
+
         cnt = conn.execute("SELECT COUNT(*) AS cnt FROM skus").fetchone()
         if cnt and int(cnt["cnt"]) > 0:
             return
@@ -263,6 +347,8 @@ def seed_demo_data() -> None:
         rng = random.Random(20261222)
         today = date.today()
         start_day = today - timedelta(days=179)
+
+        sku_ids_by_code: Dict[str, int] = {}
 
         for sku in SEED_SKUS:
             row = conn.execute(
@@ -290,12 +376,13 @@ def seed_demo_data() -> None:
                 ),
             ).fetchone()
             sku_id = int(row["id"])
+            sku_ids_by_code[sku["sku_code"]] = sku_id
 
             kind, base_d, slope, param = sku["profile"]
             batch = []
             for d_idx in range(180):
                 dt = start_day + timedelta(days=d_idx)
-                dow = dt.weekday()  # 0=Mon..6=Sun
+                dow = dt.weekday()
                 weekend_boost = 1.22 if dow in (5, 6) else (0.88 if dow == 0 else 1.0)
 
                 if kind == "steady_grow":
@@ -309,7 +396,7 @@ def seed_demo_data() -> None:
                     spike = 2.4 if rng.random() < 0.08 else 1.0
                     mu = base_d * weekend_boost * spike
                     qty = max(0, int(round(rng.gauss(mu, param))))
-                else:  # intermittent (zero_prob = param)
+                else:
                     if rng.random() < param:
                         qty = 0
                     else:
@@ -322,3 +409,72 @@ def seed_demo_data() -> None:
                     "INSERT INTO sales_daily (sale_date, sku_id, units_sold) VALUES (%s, %s, %s)",
                     batch,
                 )
+
+        # 2. Seed 2 initial Purchase Orders (1 APPROVED ready to receive, 1 SUBMITTED awaiting CFO approval)
+        po1 = conn.execute(
+            """
+            INSERT INTO purchase_orders (
+                po_code, supplier_name, status, total_units, total_cost_vnd,
+                notes, created_by, approved_by, approved_at
+            )
+            VALUES ('PO-2026-0001', 'KeyCraft Taiwan', 'APPROVED', 40, 44800000,
+                    'Scheduled Q4 keyboard restock — ready for warehouse receipt.',
+                    'planner@stockpulse.dev', 'admin@stockpulse.dev', NOW())
+            RETURNING id
+            """
+        ).fetchone()
+        conn.execute(
+            """
+            INSERT INTO purchase_order_items (po_id, sku_id, sku_code, sku_name, ordered_qty, unit_cost_vnd, subtotal_vnd)
+            VALUES (%s, %s, 'SKU-PC-004', 'Mechanical Low-Profile Keyboard 75%%', 40, 1120000, 44800000)
+            """,
+            (po1["id"], sku_ids_by_code["SKU-PC-004"]),
+        )
+
+        po2 = conn.execute(
+            """
+            INSERT INTO purchase_orders (
+                po_code, supplier_name, status, total_units, total_cost_vnd,
+                notes, created_by
+            )
+            VALUES ('PO-2026-0002', 'AeroPure Korea', 'SUBMITTED', 20, 33000000,
+                    'Urgent HEPA-13 purifier replenishment awaiting CFO budget approval.',
+                    'planner@stockpulse.dev')
+            RETURNING id
+            """
+        ).fetchone()
+        conn.execute(
+            """
+            INSERT INTO purchase_order_items (po_id, sku_id, sku_code, sku_name, ordered_qty, unit_cost_vnd, subtotal_vnd)
+            VALUES (%s, %s, 'SKU-HM-003', 'HEPA-13 Smart Air Purifier S5', 20, 1650000, 33000000)
+            """,
+            (po2["id"], sku_ids_by_code["SKU-HM-003"]),
+        )
+
+        conn.execute(
+            """
+            INSERT INTO audit_logs (actor_email, actor_role, action, entity_id, summary)
+            VALUES ('admin@stockpulse.dev', 'SUPPLY_ADMIN', 'SYSTEM_SEED', 'STOCKPULSE-V2',
+                    'Seeded 12 SKUs, 2,160 TimescaleDB daily sales points, and 2 active purchase orders.')
+            """
+        )
+
+
+def reset_and_reseed() -> None:
+    init_db(retries=5, delay_sec=0.5)
+    with get_conn() as conn:
+        conn.execute(
+            """
+            TRUNCATE TABLE
+                audit_logs,
+                inventory_movements,
+                purchase_order_items,
+                purchase_orders,
+                sales_daily,
+                skus,
+                users
+            RESTART IDENTITY CASCADE;
+            ALTER SEQUENCE po_code_seq RESTART WITH 1000;
+            """
+        )
+    seed_demo_data(force=True)
