@@ -9,7 +9,16 @@ import os
 import time
 from typing import Optional
 
-PBKDF2_ROUNDS = 10_000
+PBKDF2_ROUNDS = 600_000
+MIN_SECRET_BYTES = 32
+# Every value this repository has ever shipped as a default. Anyone can read them.
+PUBLISHED_SECRETS = frozenset(
+    {
+        "stockpulse-v2-dev-jwt-secret-change-in-prod",
+        "stockpulse-v2-dev-secret-change-in-production",
+        "ci-stockpulse-v2-secret",
+    }
+)
 
 ROLE_RANK = {
     "VIEWER": 0,
@@ -27,6 +36,16 @@ class AuthClaims:
     exp: int
 
 
+def get_jwt_secret() -> str:
+    secret = os.getenv("JWT_SECRET", "").strip()
+    if secret in PUBLISHED_SECRETS or len(secret.encode("utf-8")) < MIN_SECRET_BYTES:
+        raise RuntimeError(
+            f"JWT_SECRET must be set to a private value of at least {MIN_SECRET_BYTES} bytes, "
+            "for example the output of: openssl rand -hex 32"
+        )
+    return secret
+
+
 def role_has_at_least(actual: str, required: str) -> bool:
     a = ROLE_RANK.get(actual, -1)
     r = ROLE_RANK.get(required, -1)
@@ -37,6 +56,14 @@ def hash_password(password: str) -> str:
     salt = os.urandom(16)
     dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ROUNDS, dklen=32)
     return f"pbkdf2_sha256${PBKDF2_ROUNDS}${salt.hex()}${dk.hex()}"
+
+
+def needs_rehash(stored_hash: str) -> bool:
+    return not stored_hash.startswith(f"pbkdf2_sha256${PBKDF2_ROUNDS}$")
+
+
+# Checked when an email is unknown, so that the answer takes as long as for a known one.
+UNKNOWN_USER_HASH = f"pbkdf2_sha256${PBKDF2_ROUNDS}${'00' * 16}${'00' * 32}"
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
@@ -109,7 +136,7 @@ def verify_jwt(
 
     signing_input = f"{parts[0]}.{parts[1]}"
     expected_sig = hmac.new(
-        secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256
+        secret.encode("utf-8"), signing_input.encode("utf-8"), hashlib.sha256
     ).digest()
     if not hmac.compare_digest(provided_sig, expected_sig):
         return None

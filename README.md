@@ -1,8 +1,8 @@
 # StockPulse v2.0 — Enterprise Inventory Intelligence, Hybrid Forecasting & Row-Locked PO Lifecycle
 
-**StockPulse v2.0** is a production-grade supply-chain analytics, demand forecasting, and replenishment execution platform powered by **Python 3.12 (FastAPI)**, **Polars + DuckDB** in-memory Arrow OLAP, **TimescaleDB (PostgreSQL 16 Hypertables)**, **Live Server-Sent Events (SSE)**, and **React 19 + Apache ECharts**.
+**StockPulse v2.0** is a supply-chain analytics, demand forecasting, and replenishment execution platform powered by **Python 3.12 (FastAPI)**, **Polars + DuckDB** in-memory Arrow OLAP, **TimescaleDB (PostgreSQL 16 Hypertables)**, **Live Server-Sent Events (SSE)**, and **React 19 + Apache ECharts**.
 
-Instead of naive "low stock < 10" alerts, StockPulse runs vectorized **ABC-XYZ Pareto & volatility segmentation**, computes **lead-time + demand variance Safety Stock & Reorder Points**, forecasts SKU demand using **Additive Holt-Winters Seasonal Smoothing** and **Croston-SBA** with 14-day out-of-sample WAPE backtesting, executes **row-locked Purchase Orders** (`SUBMITTED -> APPROVED -> RECEIVED | CANCELLED`) under a strict CFO working-capital ceiling, stress-tests port/demand disruptions via a **What-If Supply Shock Simulator**, and logs every governance action under **3-tier RBAC**.
+Instead of naive "low stock < 10" alerts, StockPulse runs vectorized **ABC-XYZ Pareto & volatility segmentation**, computes **lead-time + demand variance Safety Stock & Reorder Points**, forecasts SKU demand using **Additive Holt-Winters Seasonal Smoothing** and **Croston-SBA** with 14-day out-of-sample WAPE backtesting, executes **row-locked Purchase Orders** (`SUBMITTED -> APPROVED -> RECEIVED | CANCELLED`) within the stated budget, stress-tests port/demand disruptions via a **What-If Supply Shock Simulator**, and logs every governance action under **3-tier RBAC**.
 
 ---
 
@@ -10,7 +10,8 @@ Instead of naive "low stock < 10" alerts, StockPulse runs vectorized **ABC-XYZ P
 
 1. **TimescaleDB Hypertable + Polars & DuckDB Vectorized Arrow OLAP**
    - Daily demand telemetry (`sales_daily`) lives in a real **TimescaleDB Hypertable** (`create_hypertable('sales_daily', 'sale_date')`) auto-seeded with **12 diverse SKUs × 180 days (2,160 daily rows)** plus concurrent upsert ingestion (`POST /v1/sales/ingest`, `POST /v1/sales/batch`).
-   - **DuckDB** queries **Polars** Arrow DataFrames zero-copy in memory to compute 30d/90d/180d velocities, revenue Pareto shares (`A <= 80%`, `B <= 95%`, `C > 95%`), demand Coefficients of Variation (`X < 0.25`, `Y < 0.55`, `Z >= 0.55`), and **Dead-Stock capital traps** (`>= 120` days of cover).
+   - **DuckDB** queries **Polars** Arrow DataFrames zero-copy in memory to compute 30- and 180-day demand, revenue Pareto classes (a SKU is `A` while the SKUs before it make up less than 80% of revenue, `B` while less than 95%, else `C`), demand Coefficients of Variation (`X < 0.25`, `Y < 0.55`, `Z >= 0.55`), and **Dead-Stock capital traps** (`>= 120` days of cover and at most 15 sold in 30 days).
+   - Days without a record count as nothing sold. A SKU not reported for up to 7 days is taken as not reported yet; its figures end on its last report.
 
 2. **Adaptive Time-Series Demand Forecasting + Honest 14-Day Holdout Backtesting**
    - Automatically selects **Additive Holt-Winters Triple Exponential Smoothing** (`period = 7` weekly seasonality + damped trend) for continuous retail demand, or **Croston-SBA (Syntetos-Boylan Approximation)** for intermittent/lumpy SKUs (`zero_demand_ratio >= 35%`).
@@ -19,10 +20,12 @@ Instead of naive "low stock < 10" alerts, StockPulse runs vectorized **ABC-XYZ P
 3. **Stochastic Safety Stock, Reorder Point (ROP) & What-If Supply Shock Simulator**
    - Accounts for **both demand variance ($\sigma_D^2$) and supplier lead-time variance ($\sigma_L^2$)**:
      $$SS = z_{\text{ABC}} \cdot \sqrt{L \cdot \sigma_D^2 + \bar{D}^2 \cdot \sigma_L^2}, \qquad ROP = \lceil \bar{D} \cdot L + SS \rceil$$
-   - `POST /v1/simulate/shock` perturbs supplier lead-time (`1.0x–2.5x`) and demand surge (`1.0x–2.5x`) multipliers in memory to quantify incremental stockouts, Safety Stock delta, and CFO working-capital cash shock without mutating production tables.
+   - `POST /v1/simulate/shock` perturbs supplier lead-time (`1.0x–2.5x`) and demand surge (`1.0x–2.5x`) multipliers in memory to quantify incremental stockouts, Safety Stock delta, and CFO working-capital cash shock without mutating production tables. It uses the same formulas as the live figures, so `1.0x / 1.0x` changes nothing.
 
 4. **Row-Locked Purchase Order Lifecycle (`SELECT ... FOR UPDATE`), 3-Tier RBAC & Live SSE**
-   - `POST /v1/po/optimize` maximizes **Gross Margin Protected per VND** within the CFO cash ceiling and supplier MOQs.
+   - Replenishment counts stock on hand **and on order**, so a plan that has been ordered is not suggested again. `POST /v1/po/optimize` spreads a budget over the suggestions by priority (urgency, ABC class, margin), in whole MOQ lots.
+   - `POST /v1/po/commit` always states its budget and refuses an order that exceeds it, breaks an MOQ lot, or was planned before someone else ordered the same SKUs. With an `Idempotency-Key` header, repeating a request returns the first answer instead of ordering twice.
+   - A sales record is **the total of one day**: sending it again or correcting it moves stock by the difference only. `inventory_movements` always adds up to the stock of a SKU.
    - `POST /v1/po/commit`, `/approve`, `/receive`, and `/cancel` enforce strictly ordered row locks (`ORDER BY id FOR UPDATE`) and PostgreSQL `po_code_seq` sequences — guaranteeing **zero double-receipt inventory inflation** and **zero deadlocks** under concurrent storms.
    - Pure-Python PBKDF2-HMAC-SHA256 + HS256 JWT enforces **`VIEWER` < `PLANNER` < `SUPPLY_ADMIN`** separation, RFC 4180 formula-safe CSV exports (`/v1/skus/export.csv`, `/v1/po/export.csv`), governance `audit_logs`, and real-time **SSE** updates (`/v1/events/stream`).
 
@@ -43,52 +46,80 @@ flowchart LR
 Architecture Decision Records:
 - [ADR-001: Polars + DuckDB Arrow OLAP Pipeline & Hybrid Demand Forecasting](docs/adr/001-polars-duckdb-hypertable-pipeline-and-hybrid-forecasting.md)
 - [ADR-002: Row-Locked Purchase Order Lifecycle, 3-Tier RBAC, & What-If Shock Simulator](docs/adr/002-row-locked-po-lifecycle-rbac-and-what-if-shock-simulator.md)
+- [ADR-003: Day Totals, Repeatable Orders and One Replenishment Rule](docs/adr/003-day-totals-repeatable-orders-and-one-replenishment-rule.md)
 
 ---
 
-## Demo Accounts (Seeded Automatically)
+## Quickstart
 
-| Role | Email | Password | Capabilities |
-| :--- | :--- | :--- | :--- |
-| **`SUPPLY_ADMIN`** (CFO / VP Supply) | `admin@stockpulse.dev` | `Admin@2026` | Full access: SKU creation, PO commit, CFO approval, goods receipt, cancellation, Governance Audit Trail |
-| **`PLANNER`** (Supply Planner) | `planner@stockpulse.dev` | `Planner@2026` | POS sales ingestion, PO optimization & commit, approved PO warehouse receipt, Shock Simulator |
-| **`VIEWER`** (Executive Read-Only) | `viewer@stockpulse.dev` | `Viewer@2026` | Read-only analytics, ECharts forecasts, Shock Simulator, CSV exports (mutations return `403`) |
-
----
-
-## 5-Layer Automated Verification Suite
-
-All 5 verification layers run cleanly against real TimescaleDB PG16 and real headless Chromium:
-
-| Layer | Suite | Verified Result |
-| :--- | :--- | :--- |
-| **Layer 1: Backend Unit + Coverage** | `apps/api/tests/test_engine.py` | **8 / 8 PASSED** (`1.77s`), **`98%` stmt coverage** across `app/engine` (`analytics` 100%, `csv_export` 100%, `forecast` 99%, `simulator` 98%, `auth` 94%) |
-| **Layer 2: Frontend Unit + Typecheck + Build** | `apps/web/src/lib/__tests__/stockpulse.test.ts` + `tsc --noEmit` + `vite build` | **3 / 3 PASSED** (`699ms`), **0 TypeScript errors**, production bundle built cleanly |
-| **Layer 3: Real TimescaleDB Integration** | `apps/api/tests/test_integration.py` | **4 / 4 PASSED** (`24.19s`) — hypertable health, 3-tier RBAC, full PO lifecycle & rollback, batch sales, shock sim, RFC 4180 CSV & live uvicorn SSE |
-| **Layer 4: Concurrency Race & Stress** | `apps/api/tests/test_stress.py` | **3 / 3 PASSED** (`7.14s`) — 10-way PO receive race (`1×200`, `9×409`, exact stock `320 → 360`), 12-way batch hypertable storm (`0` deadlocks), 10-way PO commit storm (`10` unique codes) |
-| **Layer 5: Full-Stack Real Chromium E2E** | `apps/web/tests/stockpulse.e2e.ts` | **3 / 3 PASSED** (`8.6s`) — RBAC AuthGate + LIVE SSE, POS ingest + PO commit/approve/receive (`320 → 360`), Supply Shock Simulator + Governance Audit Trail |
-
----
-
-## Quickstart (One Command)
+With demo data (Docker and `openssl` are needed):
 
 ```bash
-cp .env.example .env
-make up
+make demo
 ```
 
 - **Analytics & Supply Chain Console**: http://localhost:5178
 - **FastAPI OpenAPI Docs**: http://localhost:8086/docs
 - **Health & TimescaleDB Hypertable Check**: http://localhost:8086/health
 
-Run test layers via `Makefile`:
+`make demo` creates `.env` with a random signing key if there is none. `make down` stops the containers and keeps the data; `make reset` deletes it.
+
+### Demo Accounts
+
+Their passwords are public, so they only work while demo data is on (`AUTO_SEED=true`, which `make demo` sets).
+
+| Role | Email | Password | Capabilities |
+| :--- | :--- | :--- | :--- |
+| **`SUPPLY_ADMIN`** (CFO / VP Supply) | `admin@stockpulse.dev` | `Admin@2026` | Full access: SKU creation (API), PO commit, CFO approval, goods receipt, cancellation, Governance Audit Trail |
+| **`PLANNER`** (Supply Planner) | `planner@stockpulse.dev` | `Planner@2026` | POS sales ingestion, PO optimization & commit, approved PO warehouse receipt, Shock Simulator |
+| **`VIEWER`** (Executive Read-Only) | `viewer@stockpulse.dev` | `Viewer@2026` | Read-only analytics, ECharts forecasts, Shock Simulator, CSV exports (mutations return `403`) |
+
+### Without Demo Data
 
 ```bash
-make test-unit         # Layer 1: Python engine unit tests + coverage gate (>= 85%)
-make test-web          # Layer 2: Vitest + tsc + Vite build
-make test-integration  # Layer 3: Real TimescaleDB integration tests
-make test-stress       # Layer 4: Concurrency race & deadlock stress tests
-make test-e2e          # Layer 5: Playwright real Chromium E2E
+make up
+docker compose exec api python -m app.create_user you@example.com SUPPLY_ADMIN "Your Name"
+```
+
+The command asks for the password (at least 12 characters). SKUs are registered with `POST /v1/skus`.
+
+| Setting in `.env` | Meaning |
+| :--- | :--- |
+| `JWT_SECRET` | Signs the sessions. Required, private, at least 32 bytes; the API does not start otherwise. |
+| `AUTO_SEED` | `true` adds demo data and lets the demo accounts sign in. Default `false`. |
+| `BUSINESS_TIMEZONE` | Decides which day "today" is. Default `Asia/Ho_Chi_Minh`. |
+| `CORS_ORIGINS` | Addresses the web app is opened from. Default: localhost. |
+
+The API is published without TLS on port 8086. Put a reverse proxy with HTTPS in front of it before using it over a network, and start uvicorn with `--forwarded-allow-ips` set to that proxy so that sign-in limits see the real addresses.
+
+### Upgrading from 2.0
+
+1. Back up the database. The first start adds `units_deducted` to `sales_daily` and an opening balance per SKU to `inventory_movements`; 2.0 does not maintain them, so do not go back to it on the same database.
+2. Run `make env`. It replaces a missing or published `JWT_SECRET`; everyone signs in again.
+3. If the demo accounts were in use, create real ones with `create_user`. Demo accounts stop working unless `AUTO_SEED=true`.
+4. Count the stock of any SKU that has reached zero. 2.0 cut stock off at zero but noted the full sale, so correcting such an old day downwards gives back too much.
+5. API clients: `cash_budget_vnd` is now required by `/v1/po/commit`; quantities must be whole MOQ lots; `units_sold` is a day's total; dates after today are refused; `?token=` is no longer accepted.
+
+---
+
+## 5-Layer Automated Verification Suite
+
+| Layer | Suite | What it covers |
+| :--- | :--- | :--- |
+| **1. Backend unit + coverage** | `test_engine.py`, `test_login_limiter.py` | 35 tests, 99% of `app/engine`: hand-calculated safety stock and order quantities, gaps in the data, forecasts, simulator, tokens, sign-in limits |
+| **2. Web unit + types + build** | `stockpulse.test.ts`, `tsc`, `vite build` | 6 tests |
+| **3. Integration on TimescaleDB** | `test_integration.py`, `test_write_safety.py` | 50 tests: roles, PO lifecycle, budget and MOQ rules, repeated and simultaneous requests, day totals, upgrade from 2.0, access rules, live events |
+| **4. Races** | `test_stress.py` | 3 tests: 10 receipts of one PO, 12 overlapping sales batches, 10 commits |
+| **5. Browser journeys** | `stockpulse.e2e.ts` | 4 journeys in real Chromium on a new demo database |
+
+Layers 3 and 4 cannot be skipped: without a database they fail. After every one of these tests, the ledger of every SKU must add up to its stock. They wipe their database, so they refuse any whose name does not end in `_test`.
+
+```bash
+make test-unit         # Layer 1 (Python with apps/api/requirements.txt)
+make test-web          # Layer 2
+make test-integration  # Layer 3, on a separate database stockpulse_test
+make test-stress       # Layer 4, same database
+make test-e2e          # Layer 5, needs "make demo" on a new database
 ```
 
 ---

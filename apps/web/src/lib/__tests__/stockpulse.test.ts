@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   canApproveOrAdmin,
   canPlanOrReceive,
+  errorText,
   fmtVND,
+  newKey,
+  parseSse,
   poStatusBadgeClass,
   riskBadgeClass,
   roleAtLeast,
@@ -41,5 +44,35 @@ describe("StockPulse RBAC & Supply Chain UI Helpers", () => {
     expect(poStatusBadgeClass("APPROVED")).toContain("sky");
     expect(poStatusBadgeClass("RECEIVED")).toContain("emerald");
     expect(poStatusBadgeClass("CANCELLED")).toContain("rose");
+  });
+
+  it("reads live events however the network splits them", () => {
+    const text =
+      'event: connected\ndata: {"a":1}\n\n: ping\n\nevent: stockpulse_event\ndata: {"b":2}\n\n';
+    for (let cut = 0; cut <= text.length; cut++) {
+      const first = parseSse(text.slice(0, cut));
+      const second = parseSse(first.rest + text.slice(cut));
+      expect([...first.messages, ...second.messages]).toEqual([
+        { event: "connected", data: '{"a":1}' },
+        { event: "stockpulse_event", data: '{"b":2}' },
+      ]);
+      expect(second.rest).toBe("");
+    }
+  });
+
+  it("turns server errors into one readable line", () => {
+    expect(errorText("Not enough stock.")).toBe("Not enough stock.");
+    expect(
+      errorText([
+        { loc: ["body", "sale_date"], msg: "Value error, must not be after today (2026-12-30)" },
+        { loc: ["body"], msg: "Field required" },
+      ])
+    ).toBe("sale_date: must not be after today (2026-12-30); Field required");
+    expect(errorText({})).toBe("The request was rejected.");
+  });
+
+  it("makes a new key every time", () => {
+    expect(newKey()).toMatch(/^[0-9a-f]{32}$/);
+    expect(newKey()).not.toBe(newKey());
   });
 });

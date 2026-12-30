@@ -1,4 +1,4 @@
-import { fmtVND, type SupplyRole } from "./stockpulse-helpers";
+import { errorText, fmtVND, newKey, parseSse, type SseMessage, type SupplyRole } from "./stockpulse-helpers";
 
 export interface AuthUser {
   id: number;
@@ -46,7 +46,10 @@ export interface SkuMetric {
 }
 
 export interface OverviewResponse {
+  /** The day it is at the warehouse, which can differ from the browser's. */
+  business_date: string;
   summary: {
+    sales_as_of: string;
     total_skus: number;
     stockout_imminent_count: number;
     reorder_now_count: number;
@@ -89,6 +92,7 @@ export interface PoOptimizeResponse {
     supplier_name: string;
     abc_xyz: string;
     risk_status: string;
+    on_order_qty: number;
     desired_qty: number;
     allocated_qty: number;
     allocation_type: string;
@@ -204,8 +208,64 @@ export function clearSession(): void {
   window.localStorage.removeItem(SESSION_KEY);
 }
 
-export function buildSseUrl(token: string): string {
-  return `${API_BASE}/v1/events/stream?token=${encodeURIComponent(token)}`;
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message);
+  }
+}
+
+let sessionExpired = () => {};
+/** Called when the server no longer accepts the session, so that the app can show the sign-in screen. */
+export function onSessionExpired(callback: () => void): void {
+  sessionExpired = callback;
+}
+function expireSession(): void {
+  clearSession();
+  sessionExpired();
+}
+
+/**
+ * Live updates. Read with fetch because EventSource cannot send a header, and a token in the
+ * address ends up in logs and history. Reconnects until the signal is aborted.
+ */
+export async function streamEvents(
+  signal: AbortSignal,
+  onState: (state: "CONNECTING" | "LIVE" | "OFFLINE") => void,
+  onEvent: (event: SseMessage) => void
+): Promise<void> {
+  while (!signal.aborted) {
+    onState("CONNECTING");
+    try {
+      const token = getStoredSession()?.token ?? "";
+      const res = await fetch(`${API_BASE}/v1/events/stream`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal,
+      });
+      if (res.status === 401) return expireSession();
+      if (res.ok && res.body) {
+        const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+        let buffer = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const parsed = parseSse(buffer + value);
+          buffer = parsed.rest;
+          for (const message of parsed.messages) {
+            if (message.event === "connected") onState("LIVE");
+            onEvent(message);
+          }
+        }
+      }
+    } catch {
+      // Network failure or abort; the loop decides which.
+    }
+    if (signal.aborted) return;
+    onState("OFFLINE");
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
 }
 
 async function apiFetch<T>(
@@ -222,16 +282,16 @@ async function apiFetch<T>(
   }
   const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
   if (!res.ok) {
-    if (res.status === 401 && opts.auth !== false) clearSession();
+    if (res.status === 401 && opts.auth !== false) expireSession();
     let msg = `HTTP ${res.status}`;
     try {
       const data = await res.json();
-      if (data?.detail) msg = data.detail;
+      if (data?.detail) msg = errorText(data.detail);
       else if (data?.error) msg = data.error;
     } catch {
       // ignore
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
   return res.json() as Promise<T>;
 }
@@ -249,6 +309,9 @@ export async function loginWithPassword(email: string, password: string): Promis
   saveSession(data);
   return data;
 }
+
+export const fetchHealth = () =>
+  apiFetch<{ demo_mode: boolean; business_date: string }>("/health", {}, { auth: false });
 
 export const fetchMe = () => apiFetch<AuthUser>("/v1/auth/me");
 
@@ -272,11 +335,31 @@ export async function fetchPurchaseOrders(): Promise<PurchaseOrderDTO[]> {
   return data.purchase_orders;
 }
 
-export const commitOptimizedPO = (cashBudgetVnd: number, notes = "") =>
+export interface CommitAttempt {
+  body: string;
+  key: string;
+}
+
+/** An order for exactly the plan on screen. */
+export const newCommit = (plan: PoOptimizeResponse, notes = ""): CommitAttempt => ({
+  key: newKey(),
+  body: JSON.stringify({
+    cash_budget_vnd: plan.cash_budget_vnd,
+    items: plan.approved_orders.map((o) => ({
+      sku_id: o.sku_id,
+      ordered_qty: o.allocated_qty,
+      expected_on_order_qty: o.on_order_qty,
+    })),
+    notes,
+  }),
+});
+
+/** Sending the same attempt again never orders twice: the server answers as it did the first time. */
+export const sendCommit = ({ body, key }: CommitAttempt) =>
   apiFetch<{ created_count: number; purchase_orders: PurchaseOrderDTO[] }>("/v1/po/commit", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ cash_budget_vnd: cashBudgetVnd, notes }),
+    headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+    body,
   });
 
 export const approvePO = (poId: number) =>

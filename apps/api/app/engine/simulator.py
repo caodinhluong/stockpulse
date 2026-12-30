@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import math
 from typing import Any, Dict, List
 
-from app.engine.analytics import SERVICE_LEVEL_Z, optimize_purchase_orders
+from app.engine.analytics import SERVICE_LEVEL_Z, optimize_purchase_orders, replenishment
 
 
 def simulate_supply_shock(
@@ -29,41 +28,23 @@ def simulate_supply_shock(
     escalations: List[Dict[str, Any]] = []
 
     for sku in enriched_skus:
-        abc = sku["abc_class"]
-        z = SERVICE_LEVEL_Z.get(abc, 1.65)
-
         eff_d = round(float(sku["effective_daily_demand"]) * dm_mult, 2)
-        std_d = float(sku["demand_cv"]) * eff_d if float(sku["demand_cv"]) < 9.0 else 0.0
-        lead = round(float(sku["lead_time_days"]) * lt_mult, 1)
-        lead_std = round(float(sku["lead_time_std_days"]) * lt_mult, 2)
-
-        safety_stock = math.ceil(
-            z * math.sqrt(max(0.0, lead * (std_d ** 2) + (eff_d ** 2) * (lead_std ** 2)))
+        lead = float(sku["lead_time_days"]) * lt_mult
+        lead_std = float(sku["lead_time_std_days"]) * lt_mult
+        plan = replenishment(
+            z=SERVICE_LEVEL_Z[sku["abc_class"]],
+            daily=eff_d,
+            daily_std=float(sku["std_daily_demand"]) * dm_mult,
+            units_30d=float(sku["units_30d"]) * dm_mult,
+            lead=lead,
+            lead_std=lead_std,
+            on_hand=int(sku["on_hand_qty"]),
+            on_order=int(sku["on_order_qty"]),
+            moq=int(sku["moq"]),
         )
-        rop = math.ceil(eff_d * lead + safety_stock)
-        on_hand = int(sku["on_hand_qty"])
-        on_order = int(sku["on_order_qty"])
-        net_pos = on_hand + on_order
-        dos = round(on_hand / eff_d, 1) if eff_d > 0.01 else 999.0
-
-        target_stock = math.ceil(eff_d * (lead + 30.0) + safety_stock)
-        raw_need = max(0, target_stock - net_pos)
-        moq = max(1, int(sku["moq"]))
-        suggested_qty = 0
-        if net_pos <= rop or dos <= (lead + 10):
-            suggested_qty = max(moq, int(math.ceil(raw_need / moq) * moq)) if raw_need > 0 else moq
-
-        if dos <= lead:
-            shocked_risk = "STOCKOUT_IMMINENT"
-        elif net_pos <= rop:
-            shocked_risk = "REORDER_NOW"
-        elif sku["risk_status"] == "DEAD_STOCK_TRAP" and dos >= 120.0:
-            shocked_risk = "DEAD_STOCK_TRAP"
-        else:
-            shocked_risk = "HEALTHY"
-
+        shocked_risk = plan["risk_status"]
         unit_cost = int(sku["unit_cost_vnd"])
-        shocked_po_cost = suggested_qty * unit_cost
+        shocked_po_cost = plan["suggested_order_qty"] * unit_cost
 
         updated = dict(sku)
         updated.update(
@@ -71,12 +52,8 @@ def simulate_supply_shock(
                 "lead_time_days": lead,
                 "lead_time_std_days": lead_std,
                 "effective_daily_demand": eff_d,
-                "safety_stock": safety_stock,
-                "reorder_point": rop,
-                "days_of_supply": dos,
-                "suggested_order_qty": suggested_qty,
+                **plan,
                 "suggested_po_cost_vnd": shocked_po_cost,
-                "risk_status": shocked_risk,
             }
         )
         shocked_skus.append(updated)
@@ -91,8 +68,8 @@ def simulate_supply_shock(
                     "baseline_risk": sku["risk_status"],
                     "shocked_risk": shocked_risk,
                     "baseline_dos": sku["days_of_supply"],
-                    "shocked_dos": dos,
-                    "delta_safety_stock": safety_stock - int(sku["safety_stock"]),
+                    "shocked_dos": plan["days_of_supply"],
+                    "delta_safety_stock": plan["safety_stock"] - int(sku["safety_stock"]),
                     "delta_po_cost_vnd": shocked_po_cost - int(sku["suggested_po_cost_vnd"]),
                 }
             )

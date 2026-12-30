@@ -1,6 +1,6 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { TrendingUp } from "lucide-react";
-import { loginWithPassword, type AuthSession } from "../lib/api";
+import { fetchHealth, loginWithPassword, type AuthSession } from "../lib/api";
 
 interface AuthGateProps {
   onAuthenticated: (session: AuthSession) => void;
@@ -34,10 +34,17 @@ const DEMO_ACCOUNTS = [
 ];
 
 export default function AuthGate({ onAuthenticated }: AuthGateProps) {
-  const [email, setEmail] = useState("admin@stockpulse.dev");
-  const [password, setPassword] = useState("Admin@2026");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [demo, setDemo] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetchHealth()
+      .then((health) => setDemo(health.demo_mode))
+      .catch(() => setError("Unable to reach the StockPulse API"));
+  }, []);
 
   const signIn = async (targetEmail: string, targetPass: string) => {
     setBusy(true);
@@ -81,6 +88,7 @@ export default function AuthGate({ onAuthenticated }: AuthGateProps) {
           </div>
         )}
 
+        {demo && (
         <div>
           <div className="mb-2 text-[11px] font-bold uppercase tracking-wider text-slate-400">
             1-Click Demo Supply Chain Roles
@@ -105,6 +113,7 @@ export default function AuthGate({ onAuthenticated }: AuthGateProps) {
             ))}
           </div>
         </div>
+        )}
 
         <form
           onSubmit={(e) => {
@@ -114,7 +123,7 @@ export default function AuthGate({ onAuthenticated }: AuthGateProps) {
           className="space-y-3 border-t border-slate-800 pt-5"
         >
           <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-            Or Sign In With Credentials
+            {demo ? "Or sign in with credentials" : "Sign in"}
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
@@ -124,6 +133,7 @@ export default function AuthGate({ onAuthenticated }: AuthGateProps) {
               <input
                 id="login-email"
                 type="email"
+                autoComplete="username"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -137,6 +147,7 @@ export default function AuthGate({ onAuthenticated }: AuthGateProps) {
               <input
                 id="login-pass"
                 type="password"
+                autoComplete="current-password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}

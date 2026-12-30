@@ -36,14 +36,22 @@ test.describe.serial("StockPulse v2.0 Full-Stack Supply Chain Console (Real Chro
     await expect(page.getByTestId("input-sale-units")).toBeVisible();
     await page.getByTestId("input-sale-units").fill("10");
     await page.getByTestId("btn-log-sale").click();
-    await expect(page.getByTestId("status-banner")).toContainText("Ingested 10 sold");
+    await expect(page.getByTestId("status-banner")).toContainText("Saved 10 sold");
 
     // Optimizer tab -> 1-click commit PO(s) -> auto-switches to PO Pipeline
     await page.getByTestId("tab-optimizer").click();
+    await page.locator('input[type="range"]').fill("2500"); // Enough for the whole plan
+    await expect(page.getByText("2500M ₫")).toBeVisible();
     await expect(page.getByTestId("btn-commit-po")).toBeVisible();
     await page.getByTestId("btn-commit-po").click();
     await expect(page.getByTestId("po-pipeline-list")).toBeVisible();
     await expect(page.getByTestId("status-banner")).toContainText("Committed");
+
+    // The plan is on order now, so it is not offered a second time
+    await page.getByTestId("tab-optimizer").click();
+    await expect(page.getByText("0.0% budget utilized").or(page.getByText("0% budget utilized"))).toBeVisible();
+    await expect(page.getByTestId("btn-commit-po")).toHaveCount(0);
+    await page.getByTestId("tab-orders").click();
 
     // Approve seeded SUBMITTED PO-2026-0002
     await expect(page.getByTestId("po-status-PO-2026-0002")).toHaveText("SUBMITTED");
@@ -80,5 +88,70 @@ test.describe.serial("StockPulse v2.0 Full-Stack Supply Chain Console (Real Chro
     expect(auditText).toContain("PO_COMMITTED");
     expect(auditText).toContain("PO_APPROVED");
     expect(auditText).toContain("PO_RECEIVED");
+  });
+
+  test("4. Repeating a commit that got no answer does not order twice, and an expired session returns to sign-in", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.getByTestId("demo-login-admin").click();
+    await expect(page.getByTestId("active-role")).toHaveText("SUPPLY_ADMIN");
+
+    // Free some SKUs to order again: cancel one of the orders made before
+    await page.getByTestId("tab-orders").click();
+    await page.locator('[data-testid^="btn-cancel-PO-"]').first().click();
+    await expect(page.getByTestId("status-banner")).toContainText("Cancelled");
+
+    // The server handles the first attempt, but its answer never arrives
+    const keys: string[] = [];
+    const orders: string[] = [];
+    await page.route("**/v1/po/commit", async (route) => {
+      keys.push(route.request().headers()["idempotency-key"] ?? "");
+      const response = await route.fetch();
+      orders.push((await response.json()).purchase_orders[0].po_code);
+      if (keys.length === 1) await route.abort();
+      else await route.fulfill({ response });
+    });
+    await page.getByTestId("tab-optimizer").click();
+    await expect(page.getByTestId("btn-commit-po")).toBeVisible();
+    await page.getByTestId("btn-commit-po").click();
+    await expect.poll(() => keys.length).toBe(1);
+    // The plan has moved on by now, but the only thing offered is to settle the first attempt
+    await expect(page.getByTestId("commit-unanswered")).toBeVisible();
+    await expect(page.getByTestId("btn-commit-po")).toHaveCount(0);
+    await page.getByTestId("btn-resend-po").click();
+    await expect.poll(() => keys.length).toBe(2);
+    expect(keys[0]).toMatch(/^[0-9a-f]{32}$/);
+    expect(keys[1]).toBe(keys[0]);
+    await expect.poll(() => orders.length).toBe(2);
+    expect(orders[1]).toBe(orders[0]);
+    await expect(page.getByTestId("status-banner")).toContainText("Committed");
+
+    await expect(page.getByTestId("po-pipeline-list")).toBeVisible();
+
+    // A page left open past midnight does not write today's sales over yesterday's
+    await page.getByTestId("tab-forecast").click();
+    let saved = 0;
+    await page.route("**/v1/sales/ingest", (route) => (saved++, route.continue()));
+    await page.route("**/health", (route) => route.fulfill({ json: { demo_mode: true, business_date: "2099-01-01" } }));
+    await page.getByTestId("btn-log-sale").click();
+    await expect(page.getByTestId("status-banner")).toContainText("It is now 2099-01-01");
+    expect(saved).toBe(0);
+    await page.unroute("**/health");
+
+    // No token in any address, and a refused one leads back to the sign-in screen
+    const urls: string[] = [];
+    page.on("request", (request) => urls.push(request.url()));
+    await page.reload();
+    await expect(page.getByTestId("sse-status")).toContainText("LIVE SSE");
+    await expect(page.getByTestId("sku-card-SKU-AC-005")).toBeVisible();
+    expect(urls.filter((url) => url.includes("token="))).toEqual([]);
+    await page.evaluate(() => {
+      const key = "stockpulse_v2_session";
+      const saved = JSON.parse(localStorage.getItem(key)!);
+      localStorage.setItem(key, JSON.stringify({ ...saved, token: "a.b.c" }));
+    });
+    await page.getByTestId("sku-card-SKU-AC-005").click();
+    await expect(page.getByTestId("login-submit")).toBeVisible();
   });
 });

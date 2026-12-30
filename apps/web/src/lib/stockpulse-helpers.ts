@@ -27,6 +27,46 @@ export function fmtVND(v: number): string {
   return `${sign}${Math.round(abs).toLocaleString("en-US")} ₫`;
 }
 
+/** FastAPI sends a sentence for its own errors and a list for rejected fields. */
+export function errorText(detail: unknown): string {
+  if (typeof detail === "string") return detail;
+  if (!Array.isArray(detail)) return "The request was rejected.";
+  return detail
+    .map((d: { loc?: unknown[]; msg?: string }) => {
+      const field = d.loc?.filter((part) => part !== "body").join(".");
+      const message = (d.msg ?? "is not valid").replace(/^Value error, /, "");
+      return field ? `${field}: ${message}` : message;
+    })
+    .join("; ");
+}
+
+export interface SseMessage {
+  event: string;
+  data: string;
+}
+
+/** Splits received text into complete messages and the unfinished rest. Comments (pings) are dropped. */
+export function parseSse(text: string): { messages: SseMessage[]; rest: string } {
+  const blocks = text.split("\n\n");
+  const rest = blocks.pop() ?? "";
+  const messages: SseMessage[] = [];
+  for (const block of blocks) {
+    let event = "message";
+    const data: string[] = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event: ")) event = line.slice(7);
+      else if (line.startsWith("data: ")) data.push(line.slice(6));
+    }
+    if (data.length > 0) messages.push({ event, data: data.join("\n") });
+  }
+  return { messages, rest };
+}
+
+/** crypto.randomUUID only exists on https and localhost. */
+export function newKey(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export function riskBadgeClass(status: string): string {
   switch (status) {
     case "STOCKOUT_IMMINENT":

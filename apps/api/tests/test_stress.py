@@ -1,21 +1,17 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
-import os
+from datetime import timedelta
 import threading
 
 from fastapi.testclient import TestClient
 import pytest
 
-from app.db import reset_and_reseed
+from app.business_day import business_today
 from app.main import app
 
 
-def _require_timescale() -> None:
-    if not os.getenv("STOCKPULSE_TEST_DB"):
-        pytest.skip("STOCKPULSE_TEST_DB not set; skipping real TimescaleDB stress test")
-    reset_and_reseed()
+pytestmark = pytest.mark.usefixtures("fresh_database")
 
 
 def _login(client: TestClient, email: str, password: str) -> str:
@@ -29,7 +25,6 @@ def _auth(token: str) -> dict[str, str]:
 
 
 def test_stress_10way_po_receive_race_zero_double_stock_inflation():
-    _require_timescale()
     with TestClient(app) as client:
         planner_tok = _login(client, "planner@stockpulse.dev", "Planner@2026")
 
@@ -57,13 +52,12 @@ def test_stress_10way_po_receive_race_zero_double_stock_inflation():
 
 
 def test_stress_12way_batch_sales_hypertable_upsert_storm():
-    _require_timescale()
     with TestClient(app) as client:
         planner_tok = _login(client, "planner@stockpulse.dev", "Planner@2026")
 
         workers = 12
         barrier = threading.Barrier(workers)
-        today = date.today()
+        today = business_today()
 
         def worker(idx: int) -> int:
             barrier.wait()
@@ -88,7 +82,6 @@ def test_stress_12way_batch_sales_hypertable_upsert_storm():
 
 
 def test_stress_10way_po_commit_storm_unique_codes_exact_on_order():
-    _require_timescale()
     with TestClient(app) as client:
         planner_tok = _login(client, "planner@stockpulse.dev", "Planner@2026")
 
@@ -101,7 +94,8 @@ def test_stress_10way_po_commit_storm_unique_codes_exact_on_order():
                 "/v1/po/commit",
                 headers=_auth(planner_tok),
                 json={
-                    "items": [{"sku_id": 1, "ordered_qty": 10}],
+                    "cash_budget_vnd": 21_000_000,
+                    "items": [{"sku_id": 1, "ordered_qty": 50}],
                     "notes": f"Concurrent commit #{idx}",
                 },
             )
@@ -117,7 +111,7 @@ def test_stress_10way_po_commit_storm_unique_codes_exact_on_order():
         assert statuses.count(201) == workers, f"Expected {workers} 201s, got {statuses}"
         assert len(set(po_codes)) == workers, f"Duplicate PO codes generated: {po_codes}"
 
-        # SKU #1 started at on_order=0; 10 concurrent commits of 10 units -> strictly 100!
+        # SKU #1 started at on_order=0; 10 concurrent commits of 50 units -> strictly 500!
         ov = client.get("/v1/overview", headers=_auth(planner_tok)).json()
         sku1 = next(s for s in ov["skus"] if s["id"] == 1)
-        assert sku1["on_order_qty"] == 100
+        assert sku1["on_order_qty"] == 500

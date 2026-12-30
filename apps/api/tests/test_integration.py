@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from datetime import date
-import os
 import threading
 import time
 
@@ -10,14 +8,11 @@ import httpx
 import pytest
 import uvicorn
 
-from app.db import reset_and_reseed
+from app.business_day import business_today
 from app.main import app
 
 
-def _require_timescale() -> None:
-    if not os.getenv("STOCKPULSE_TEST_DB"):
-        pytest.skip("STOCKPULSE_TEST_DB not set; skipping real TimescaleDB integration test")
-    reset_and_reseed()
+pytestmark = pytest.mark.usefixtures("fresh_database")
 
 
 def _login(client: TestClient, email: str, password: str) -> str:
@@ -31,7 +26,6 @@ def _auth(token: str) -> dict[str, str]:
 
 
 def test_integration_health_timescaledb_and_rbac_matrix():
-    _require_timescale()
     with TestClient(app) as client:
         # /health is public & confirms TimescaleDB hypertable active
         h = client.get("/health")
@@ -68,7 +62,6 @@ def test_integration_health_timescaledb_and_rbac_matrix():
 
 
 def test_integration_full_po_lifecycle_commit_approve_receive_and_cancel():
-    _require_timescale()
     with TestClient(app) as client:
         planner_tok = _login(client, "planner@stockpulse.dev", "Planner@2026")
         admin_tok = _login(client, "admin@stockpulse.dev", "Admin@2026")
@@ -83,7 +76,7 @@ def test_integration_full_po_lifecycle_commit_approve_receive_and_cancel():
         commit = client.post(
             "/v1/po/commit",
             headers=_auth(planner_tok),
-            json={"items": [{"sku_id": 1, "ordered_qty": 100}], "notes": "Integration PO test"},
+            json={"cash_budget_vnd": 42_000_000, "items": [{"sku_id": 1, "ordered_qty": 100}], "notes": "Integration PO test"},
         )
         assert commit.status_code == 201, commit.text
         po_id = commit.json()["purchase_orders"][0]["id"]
@@ -121,7 +114,6 @@ def test_integration_full_po_lifecycle_commit_approve_receive_and_cancel():
 
 
 def test_integration_forecast_batch_sales_shock_sim_and_sku_create():
-    _require_timescale()
     with TestClient(app) as client:
         planner_tok = _login(client, "planner@stockpulse.dev", "Planner@2026")
         admin_tok = _login(client, "admin@stockpulse.dev", "Admin@2026")
@@ -137,7 +129,7 @@ def test_integration_forecast_batch_sales_shock_sim_and_sku_create():
         assert "Croston-SBA" in fc9.json()["forecast"]["model"]
 
         # Batch POS sales upsert with deduct_on_hand=True
-        today_iso = date.today().isoformat()
+        today_iso = business_today().isoformat()
         batch = client.post(
             "/v1/sales/batch",
             headers=_auth(planner_tok),
@@ -181,7 +173,6 @@ def test_integration_forecast_batch_sales_shock_sim_and_sku_create():
 
 
 def test_integration_csv_exports_and_live_sse_stream():
-    _require_timescale()
 
     # Boot real uvicorn on an ephemeral port to test real async SSE streaming
     port = 18086
@@ -215,7 +206,7 @@ def test_integration_csv_exports_and_live_sse_stream():
         got_connected = False
         got_live_event = ""
         with httpx.Client(timeout=8.0) as client:
-            with client.stream("GET", f"{base}/v1/events/stream?token={token}") as resp:
+            with client.stream("GET", f"{base}/v1/events/stream", headers=_auth(token)) as resp:
                 assert resp.status_code == 200
                 lines_iter = resp.iter_lines()
                 for line in lines_iter:
