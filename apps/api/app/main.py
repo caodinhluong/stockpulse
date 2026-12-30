@@ -3,52 +3,92 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+import hashlib
 import json
+import logging
 import os
+import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+import psycopg
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.db import get_conn, init_db, seed_demo_data
-from app.engine.analytics import compute_abc_xyz_inventory_metrics, optimize_purchase_orders
-from app.engine.auth import AuthClaims, role_has_at_least, sign_jwt, verify_jwt, verify_password
+from app.business_day import business_timezone, business_today
+from app.db import DEMO_USERS, auto_seed_enabled, get_conn, init_db, seed_demo_data
+from app.engine.analytics import compute_abc_xyz_inventory_metrics, daily_series, optimize_purchase_orders
+from app.engine.auth import (
+    UNKNOWN_USER_HASH,
+    AuthClaims,
+    get_jwt_secret,
+    hash_password,
+    needs_rehash,
+    role_has_at_least,
+    sign_jwt,
+    verify_jwt,
+    verify_password,
+)
 from app.engine.csv_export import export_purchase_orders_csv, export_skus_csv
 from app.engine.forecast import forecast_sku_demand
 from app.engine.simulator import simulate_supply_shock
 from app.events import EventBroadcaster
-
-
-def get_jwt_secret() -> str:
-    return os.getenv("JWT_SECRET", "stockpulse-v2-dev-jwt-secret-change-in-prod")
-
+from app.login_limiter import LoginLimiter
 
 broadcaster = EventBroadcaster()
+login_limiter = LoginLimiter()
+
+MAX_QTY = 1_000_000
+MAX_VND = 1_000_000_000_000
+# Older days no longer count towards anything; a date this far back is a typing error.
+MAX_SALE_AGE_DAYS = 3 * 365
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Refuse to start without a private signing key or with an unknown time zone
+    get_jwt_secret()
+    business_today()
     init_db()
     seed_demo_data()
+    with get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+            logging.getLogger("uvicorn.error").warning(
+                "There are no accounts yet. Add one with: "
+                'python -m app.create_user you@example.com SUPPLY_ADMIN "Your Name"'
+            )
     yield
 
 
 app = FastAPI(
     title="StockPulse v2.0 — Inventory Intelligence, ABC-XYZ & Time-Series Forecasting API",
-    version="2.0.0",
+    version="2.1.0",
     lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[
+        o.strip()
+        for o in (os.getenv("CORS_ORIGINS") or "http://localhost:5178,http://127.0.0.1:5178").split(",")
+        if o.strip()
+    ],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
 )
+
+
+@app.exception_handler(psycopg.errors.CheckViolation)
+def on_check_violation(_request: Request, _err: Exception) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": "This would make a stock quantity negative."})
+
+
+@app.exception_handler(psycopg.errors.NumericValueOutOfRange)
+def on_number_out_of_range(_request: Request, _err: Exception) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": "The resulting quantity or amount is too large."})
 
 
 # ---------------------------------------------------------------------------
@@ -56,8 +96,8 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 
 class LoginRequest(BaseModel):
-    email: str
-    password: str
+    email: str = Field(..., max_length=320)
+    password: str = Field(..., max_length=1024)
 
 
 class CreateSkuRequest(BaseModel):
@@ -65,12 +105,12 @@ class CreateSkuRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=160)
     category: str = Field(..., min_length=2, max_length=60)
     supplier_name: str = Field(..., min_length=2, max_length=120)
-    unit_cost_vnd: int = Field(..., gt=0)
-    unit_price_vnd: int = Field(..., gt=0)
-    on_hand_qty: int = Field(default=0, ge=0)
-    moq: int = Field(default=10, ge=1)
-    lead_time_days: float = Field(default=7.0, gt=0)
-    lead_time_std_days: float = Field(default=1.5, ge=0)
+    unit_cost_vnd: int = Field(..., gt=0, le=MAX_VND)
+    unit_price_vnd: int = Field(..., gt=0, le=MAX_VND)
+    on_hand_qty: int = Field(default=0, ge=0, le=MAX_QTY)
+    moq: int = Field(default=10, ge=1, le=MAX_QTY)
+    lead_time_days: float = Field(default=7.0, gt=0, le=365)
+    lead_time_std_days: float = Field(default=1.5, ge=0, le=365)
 
 
 class OptimizePORequest(BaseModel):
@@ -79,24 +119,46 @@ class OptimizePORequest(BaseModel):
 
 class CommitPOItem(BaseModel):
     sku_id: int
-    ordered_qty: int = Field(..., gt=0)
+    ordered_qty: int = Field(..., gt=0, le=MAX_QTY)
+    # The on-order quantity the plan was made with. If it has changed, someone else has ordered meanwhile.
+    expected_on_order_qty: Optional[int] = Field(default=None, ge=0)
 
 
 class CommitPORequest(BaseModel):
-    cash_budget_vnd: Optional[int] = Field(default=None, ge=0)
-    items: Optional[List[CommitPOItem]] = None
+    """With items, exactly those are ordered. Without, the server plans within the budget itself."""
+
+    cash_budget_vnd: int = Field(..., ge=0)
+    items: Optional[List[CommitPOItem]] = Field(default=None, min_length=1, max_length=10_000)
     notes: str = ""
 
 
 class SaleIngestRequest(BaseModel):
+    """The total sold on one day. Sending a day again replaces its total."""
+
     sku_id: int
     sale_date: date
-    units_sold: int = Field(..., ge=0)
+    units_sold: int = Field(..., ge=0, le=MAX_QTY)
     deduct_on_hand: bool = False
+
+    @field_validator("sale_date")
+    @classmethod
+    def _within_reach(cls, value: date) -> date:
+        today = business_today()
+        if value > today:
+            raise ValueError(f"must not be after today ({today.isoformat()})")
+        if value < today - timedelta(days=MAX_SALE_AGE_DAYS):
+            raise ValueError(f"must be within the last {MAX_SALE_AGE_DAYS} days")
+        return value
 
 
 class BatchSaleIngestRequest(BaseModel):
     records: List[SaleIngestRequest] = Field(..., min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def _one_total_per_day(self) -> "BatchSaleIngestRequest":
+        if len({(r.sku_id, r.sale_date) for r in self.records}) != len(self.records):
+            raise ValueError("a SKU appears twice on the same day; send one total per day")
+        return self
 
 
 class ShockSimulationRequest(BaseModel):
@@ -114,11 +176,9 @@ def _require_auth(request: Request, min_role: str = "VIEWER") -> AuthClaims:
     auth_header = request.headers.get("authorization", "")
     if auth_header.lower().startswith("bearer "):
         token = auth_header[7:].strip()
-    if not token:
-        token = request.query_params.get("token")
 
     claims = verify_jwt(token, get_jwt_secret())
-    if claims is None:
+    if claims is None or (claims.email in DEMO_USERS and not auto_seed_enabled()):
         raise HTTPException(status_code=401, detail="Missing or invalid authentication token.")
     if not role_has_at_least(claims.role, min_role):
         raise HTTPException(
@@ -138,13 +198,37 @@ def _record_audit(conn: Any, actor: AuthClaims, action: str, entity_id: str, sum
     )
 
 
+def _record_movement(
+    conn: Any,
+    actor: AuthClaims,
+    sku_id: int,
+    movement_type: str,
+    delta_on_hand: int,
+    delta_on_order: int,
+    notes: str,
+    po_id: Optional[int] = None,
+) -> None:
+    """Every change of on_hand_qty or on_order_qty goes with one of these, so a SKU's movements add up to its stock."""
+    conn.execute(
+        """
+        INSERT INTO inventory_movements (sku_id, po_id, movement_type, delta_on_hand, delta_on_order, actor_email, notes)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """,
+        (sku_id, po_id, movement_type, delta_on_hand, delta_on_order, actor.email, notes),
+    )
+
+
+def _analytics(conn: Any) -> Dict[str, Any]:
+    skus = conn.execute("SELECT * FROM skus ORDER BY id ASC").fetchall()
+    sales = conn.execute(
+        "SELECT sale_date, sku_id, units_sold FROM sales_daily ORDER BY sale_date ASC"
+    ).fetchall()
+    return compute_abc_xyz_inventory_metrics(skus, sales, business_today())
+
+
 def _load_all_analytics() -> Dict[str, Any]:
     with get_conn() as conn:
-        skus = conn.execute("SELECT * FROM skus ORDER BY id ASC").fetchall()
-        sales = conn.execute(
-            "SELECT sale_date, sku_id, units_sold FROM sales_daily ORDER BY sale_date ASC"
-        ).fetchall()
-    return compute_abc_xyz_inventory_metrics(skus, sales)
+        return _analytics(conn)
 
 
 def _fetch_po_list() -> List[Dict[str, Any]]:
@@ -208,11 +292,16 @@ def health() -> Dict[str, Any]:
         ).fetchone()
         sku_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM skus").fetchone()
         sales_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM sales_daily").fetchone()
+        demo_ok = conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE email = ANY(%s)) AS ok", (list(DEMO_USERS),)
+        ).fetchone()
         po_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM purchase_orders").fetchone()
 
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "2.1.0",
+        "business_date": business_today().isoformat(),
+        "demo_mode": auto_seed_enabled() and bool(demo_ok["ok"]),
         "database": "connected",
         "timescaledb": bool(ts_ok["ok"]) if ts_ok else False,
         "hypertable_sales_daily": bool(ht_ok["ok"]) if ht_ok else False,
@@ -223,15 +312,35 @@ def health() -> Dict[str, Any]:
 
 
 @app.post("/v1/auth/login")
-def login(payload: LoginRequest) -> Dict[str, Any]:
+def login(request: Request, payload: LoginRequest) -> Dict[str, Any]:
     email_norm = payload.email.strip().lower()
     with get_conn() as conn:
         user = conn.execute(
             "SELECT id, email, full_name, role, password_hash FROM users WHERE LOWER(email) = %s",
             (email_norm,),
         ).fetchone()
-    if not user or not verify_password(payload.password, user["password_hash"]):
+
+    address = request.client.host if request.client else ""
+    wait = login_limiter.start(address, email_norm)
+    if wait:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed sign-ins. Try again in {-(-wait // 60)} minute(s).",
+            headers={"Retry-After": str(wait)},
+        )
+    stored_hash = str(user["password_hash"]) if user else UNKNOWN_USER_HASH
+    if not verify_password(payload.password, stored_hash) or not user:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+    login_limiter.succeeded(address, email_norm)
+
+    if email_norm in DEMO_USERS and not auto_seed_enabled():
+        raise HTTPException(status_code=403, detail="Demo accounts are switched off on this server.")
+    if needs_rehash(stored_hash):
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = %s WHERE id = %s AND password_hash = %s",
+                (hash_password(payload.password), user["id"], stored_hash),
+            )
 
     token = sign_jwt(
         int(user["id"]),
@@ -275,6 +384,7 @@ def get_overview(request: Request, abc_xyz: Optional[str] = Query(default=None))
         target = abc_xyz.strip().upper()
         skus = [s for s in skus if s["abc_xyz"] == target]
     return {
+        "business_date": business_today().isoformat(),
         "summary": data["summary"],
         "abc_xyz_matrix": data["abc_xyz_matrix"],
         "skus": skus,
@@ -286,9 +396,6 @@ def create_sku(request: Request, payload: CreateSkuRequest) -> Dict[str, Any]:
     actor = _require_auth(request, "SUPPLY_ADMIN")
     code = payload.sku_code.strip().upper()
     with get_conn() as conn:
-        dup = conn.execute("SELECT id FROM skus WHERE sku_code = %s", (code,)).fetchone()
-        if dup:
-            raise HTTPException(status_code=409, detail=f"SKU code '{code}' already exists.")
         row = conn.execute(
             """
             INSERT INTO skus (
@@ -297,6 +404,7 @@ def create_sku(request: Request, payload: CreateSkuRequest) -> Dict[str, Any]:
                 moq, lead_time_days, lead_time_std_days
             )
             VALUES (%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s)
+            ON CONFLICT (sku_code) DO NOTHING
             RETURNING *
             """,
             (
@@ -312,6 +420,10 @@ def create_sku(request: Request, payload: CreateSkuRequest) -> Dict[str, Any]:
                 payload.lead_time_std_days,
             ),
         ).fetchone()
+        if not row:
+            raise HTTPException(status_code=409, detail=f"SKU code '{code}' already exists.")
+        if payload.on_hand_qty:
+            _record_movement(conn, actor, row["id"], "OPENING_BALANCE", payload.on_hand_qty, 0, "Stock at registration")
         _record_audit(conn, actor, "SKU_CREATED", code, f"Registered SKU {code} ({payload.name.strip()})")
 
     broadcaster.publish("SKU_CREATED", f"Registered new SKU {code}", actor.email, code)
@@ -343,18 +455,17 @@ def get_sku_forecast(
         raise HTTPException(status_code=404, detail=f"SKU {sku_id} not found")
 
     with get_conn() as conn:
+        listed = conn.execute("SELECT created_at FROM skus WHERE id = %s", (sku_id,)).fetchone()
         rows = conn.execute(
-            """
-            SELECT sale_date, units_sold
-            FROM sales_daily
-            WHERE sku_id = %s
-            ORDER BY sale_date ASC
-            """,
+            "SELECT sale_date, units_sold FROM sales_daily WHERE sku_id = %s",
             (sku_id,),
         ).fetchall()
 
-    dates = [r["sale_date"] for r in rows]
-    qtys = [float(r["units_sold"]) for r in rows]
+    dates, qtys = daily_series(
+        rows,
+        date.fromisoformat(analytics["summary"]["sales_as_of"]),
+        listed["created_at"].astimezone(business_timezone()).date() if listed else None,
+    )
     fc = forecast_sku_demand(dates, qtys, horizon=horizon)
 
     projected_inv: List[Dict[str, Any]] = []
@@ -366,8 +477,8 @@ def get_sku_forecast(
     return {
         "sku": sku_metric,
         "history": [
-            {"date": r["sale_date"].isoformat(), "units_sold": int(r["units_sold"])}
-            for r in rows[-90:]
+            {"date": d.isoformat(), "units_sold": int(q)}
+            for d, q in list(zip(dates, qtys))[-90:]
         ],
         "forecast": fc,
         "inventory_projection": projected_inv,
@@ -402,43 +513,109 @@ def export_pos(request: Request) -> PlainTextResponse:
     )
 
 
+def _claim_idempotency_key(
+    conn: Any, actor: AuthClaims, key: str, payload: CommitPORequest
+) -> Optional[Dict[str, Any]]:
+    """
+    Returns the first answer if this key was used before, or None if the caller is the first.
+    While the first request is still running, the insert waits for it to finish.
+    """
+    fingerprint = hashlib.sha256(payload.model_dump_json().encode("utf-8")).hexdigest()
+    claimed = conn.execute(
+        """
+        INSERT INTO idempotency_keys (actor_email, key, fingerprint) VALUES (%s, %s, %s)
+        ON CONFLICT DO NOTHING
+        RETURNING key
+        """,
+        (actor.email, key, fingerprint),
+    ).fetchone()
+    if claimed:
+        return None
+    earlier = conn.execute(
+        "SELECT fingerprint, response FROM idempotency_keys WHERE actor_email = %s AND key = %s",
+        (actor.email, key),
+    ).fetchone()
+    if earlier["fingerprint"] != fingerprint:
+        raise HTTPException(status_code=422, detail="This Idempotency-Key was already used for a different order.")
+    return earlier["response"]
+
+
+def _check_order(payload: CommitPORequest, quantities: Dict[int, int], sku_map: Dict[int, Any]) -> None:
+    """Called with the SKU rows locked: the order must be up to date, in whole MOQ lots and within budget."""
+    stale = sorted(
+        {
+            str(sku_map[it.sku_id]["sku_code"])
+            for it in payload.items or []
+            if it.expected_on_order_qty not in (None, int(sku_map[it.sku_id]["on_order_qty"]))
+        }
+    )
+    if stale:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Orders changed since this plan was made ({', '.join(stale)}). Review the new plan first.",
+        )
+
+    odd_lots = [
+        f"{sku_map[sid]['sku_code']} comes in lots of {sku_map[sid]['moq']}, not {qty}"
+        for sid, qty in quantities.items()
+        if qty % max(1, int(sku_map[sid]["moq"])) != 0
+    ]
+    if odd_lots:
+        raise HTTPException(status_code=422, detail=f"{'; '.join(odd_lots)}.")
+
+    total = sum(qty * int(sku_map[sid]["unit_cost_vnd"]) for sid, qty in quantities.items())
+    if total > payload.cash_budget_vnd:
+        raise HTTPException(
+            status_code=422,
+            detail=f"The order costs {total:,} VND, over the budget of {payload.cash_budget_vnd:,} VND.",
+        )
+
+
 @app.post("/v1/po/commit", status_code=201)
-def commit_purchase_orders(request: Request, payload: CommitPORequest) -> Dict[str, Any]:
+def commit_purchase_orders(
+    request: Request,
+    payload: CommitPORequest,
+    idempotency_key: Optional[str] = Header(default=None, min_length=8, max_length=200),
+) -> Dict[str, Any]:
+    """
+    Creates one purchase order per supplier. A repeated request with the same Idempotency-Key gets the
+    first answer again instead of a second set of orders.
+    """
     actor = _require_auth(request, "PLANNER")
 
-    requested_items: List[Dict[str, int]] = []
-    if payload.items:
-        for it in payload.items:
-            requested_items.append({"sku_id": it.sku_id, "ordered_qty": it.ordered_qty})
-    elif payload.cash_budget_vnd is not None:
-        analytics = _load_all_analytics()
-        plan = optimize_purchase_orders(analytics["skus"], payload.cash_budget_vnd)
-        for o in plan["approved_orders"]:
-            requested_items.append({"sku_id": int(o["sku_id"]), "ordered_qty": int(o["allocated_qty"])})
-    else:
-        raise HTTPException(status_code=422, detail="Provide either cash_budget_vnd or explicit items.")
-
-    if not requested_items:
-        raise HTTPException(status_code=422, detail="No orderable SKUs fit inside the requested budget.")
-
-    # Merge duplicate sku_ids and sort deterministically to prevent lock-order deadlocks
-    merged_qty: Dict[int, int] = defaultdict(int)
-    for it in requested_items:
-        merged_qty[it["sku_id"]] += it["ordered_qty"]
-    sorted_ids = sorted(merged_qty.keys())
-
     created_pos: List[Dict[str, Any]] = []
-    year_str = datetime.now(timezone.utc).strftime("%Y")
+    year_str = business_today().strftime("%Y")
 
     with get_conn() as conn:
-        sku_rows = conn.execute(
-            "SELECT * FROM skus WHERE id = ANY(%s) ORDER BY id ASC FOR UPDATE",
-            (sorted_ids,),
-        ).fetchall()
+        if idempotency_key:
+            earlier = _claim_idempotency_key(conn, actor, idempotency_key, payload)
+            if earlier is not None:
+                return earlier
+
+        # SKU rows are always locked in id order, so two commits cannot deadlock.
+        merged_qty: Dict[int, int] = defaultdict(int)
+        if payload.items:
+            for it in payload.items:
+                merged_qty[it.sku_id] += it.ordered_qty
+            sku_rows = conn.execute(
+                "SELECT * FROM skus WHERE id = ANY(%s) ORDER BY id ASC FOR UPDATE",
+                (sorted(merged_qty),),
+            ).fetchall()
+        else:
+            # Plan only once every SKU is locked: a second request then sees what the first one ordered.
+            sku_rows = conn.execute("SELECT * FROM skus ORDER BY id ASC FOR UPDATE").fetchall()
+            plan = optimize_purchase_orders(_analytics(conn)["skus"], payload.cash_budget_vnd)
+            for o in plan["approved_orders"]:
+                merged_qty[int(o["sku_id"])] = int(o["allocated_qty"])
+            if not merged_qty:
+                raise HTTPException(status_code=422, detail="Nothing needs ordering within this budget.")
+
         sku_map = {int(r["id"]): r for r in sku_rows}
-        if len(sku_map) != len(sorted_ids):
-            missing = [sid for sid in sorted_ids if sid not in sku_map]
+        sorted_ids = sorted(merged_qty)
+        missing = [sid for sid in sorted_ids if sid not in sku_map]
+        if missing:
             raise HTTPException(status_code=404, detail=f"SKU ID(s) not found: {missing}")
+        _check_order(payload, merged_qty, sku_map)
 
         by_supplier: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         for sid in sorted_ids:
@@ -496,12 +673,8 @@ def commit_purchase_orders(request: Request, payload: CommitPORequest) -> Dict[s
                     "UPDATE skus SET on_order_qty = on_order_qty + %s WHERE id = %s",
                     (ln["ordered_qty"], ln["sku_id"]),
                 )
-                conn.execute(
-                    """
-                    INSERT INTO inventory_movements (sku_id, po_id, movement_type, delta_on_hand, delta_on_order, actor_email, notes)
-                    VALUES (%s, %s, 'PO_COMMITTED', 0, %s, %s, %s)
-                    """,
-                    (ln["sku_id"], po_id, ln["ordered_qty"], actor.email, f"Committed {po_code}"),
+                _record_movement(
+                    conn, actor, ln["sku_id"], "PO_COMMITTED", 0, ln["ordered_qty"], f"Committed {po_code}", po_id
                 )
 
             _record_audit(
@@ -523,9 +696,16 @@ def commit_purchase_orders(request: Request, payload: CommitPORequest) -> Dict[s
                 }
             )
 
+        result = {"created_count": len(created_pos), "purchase_orders": created_pos}
+        if idempotency_key:
+            conn.execute(
+                "UPDATE idempotency_keys SET response = %s WHERE actor_email = %s AND key = %s",
+                (Jsonb(result), actor.email, idempotency_key),
+            )
+
     codes_str = ", ".join(p["po_code"] for p in created_pos)
     broadcaster.publish("PO_COMMITTED", f"Committed {len(created_pos)} PO(s): {codes_str}", actor.email, codes_str)
-    return {"created_count": len(created_pos), "purchase_orders": created_pos}
+    return result
 
 
 @app.post("/v1/po/{po_id}/approve")
@@ -596,18 +776,12 @@ def receive_purchase_order(request: Request, po_id: int) -> Dict[str, Any]:
                 """
                 UPDATE skus
                 SET on_hand_qty = on_hand_qty + %s,
-                    on_order_qty = GREATEST(0, on_order_qty - %s)
+                    on_order_qty = on_order_qty - %s
                 WHERE id = %s
                 """,
                 (qty, qty, it["sku_id"]),
             )
-            conn.execute(
-                """
-                INSERT INTO inventory_movements (sku_id, po_id, movement_type, delta_on_hand, delta_on_order, actor_email, notes)
-                VALUES (%s, %s, 'PO_RECEIVED', %s, %s, %s, %s)
-                """,
-                (it["sku_id"], po_id, qty, -qty, actor.email, f"Received {po['po_code']}"),
-            )
+            _record_movement(conn, actor, it["sku_id"], "PO_RECEIVED", qty, -qty, f"Received {po['po_code']}", po_id)
 
         conn.execute(
             "UPDATE purchase_orders SET status = 'RECEIVED', received_at = NOW() WHERE id = %s",
@@ -653,16 +827,10 @@ def cancel_purchase_order(request: Request, po_id: int) -> Dict[str, Any]:
         for it in items:
             qty = int(it["ordered_qty"])
             conn.execute(
-                "UPDATE skus SET on_order_qty = GREATEST(0, on_order_qty - %s) WHERE id = %s",
+                "UPDATE skus SET on_order_qty = on_order_qty - %s WHERE id = %s",
                 (qty, it["sku_id"]),
             )
-            conn.execute(
-                """
-                INSERT INTO inventory_movements (sku_id, po_id, movement_type, delta_on_hand, delta_on_order, actor_email, notes)
-                VALUES (%s, %s, 'PO_CANCELLED', 0, %s, %s, %s)
-                """,
-                (it["sku_id"], po_id, -qty, actor.email, f"Cancelled {po['po_code']}"),
-            )
+            _record_movement(conn, actor, it["sku_id"], "PO_CANCELLED", 0, -qty, f"Cancelled {po['po_code']}", po_id)
 
         conn.execute(
             "UPDATE purchase_orders SET status = 'CANCELLED', cancelled_at = NOW() WHERE id = %s",
@@ -692,28 +860,56 @@ def _upsert_sales_batch(conn: Any, actor: AuthClaims, records: List[SaleIngestRe
         missing = [sid for sid in sku_ids if sid not in existing_ids]
         raise HTTPException(status_code=404, detail=f"SKU ID(s) not found: {missing}")
 
+    changes: List[tuple[int, SaleIngestRequest]] = []
     for rec in sorted_recs:
-        conn.execute(
+        row = conn.execute(
             """
             INSERT INTO sales_daily (sale_date, sku_id, units_sold)
             VALUES (%s, %s, %s)
             ON CONFLICT (sale_date, sku_id)
             DO UPDATE SET units_sold = EXCLUDED.units_sold
+            RETURNING units_deducted
             """,
             (rec.sale_date, rec.sku_id, rec.units_sold),
+        ).fetchone()
+        # A day already taken out of stock only moves it by the difference to the new total.
+        change = rec.units_sold - int(row["units_deducted"])
+        if rec.deduct_on_hand and change:
+            changes.append((change, rec))
+
+    # Corrections that give stock back go first, so that they can cover the deductions of the same batch.
+    for change, rec in sorted(changes, key=lambda c: c[0]):
+        stocked = conn.execute(
+            """
+            UPDATE skus SET on_hand_qty = on_hand_qty - %(change)s
+            WHERE id = %(sku_id)s AND on_hand_qty >= %(change)s
+            RETURNING id
+            """,
+            {"change": change, "sku_id": rec.sku_id},
+        ).fetchone()
+        if not stocked:
+            sku = conn.execute("SELECT sku_code, on_hand_qty FROM skus WHERE id = %s", (rec.sku_id,)).fetchone()
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{sku['sku_code']} has {sku['on_hand_qty']} on hand, but {change} would be deducted for "
+                    f"{rec.sale_date.isoformat()}. Nothing was saved. Correct the number, or record the sale "
+                    "without deducting stock."
+                ),
+            )
+        conn.execute(
+            "UPDATE sales_daily SET units_deducted = %s WHERE sale_date = %s AND sku_id = %s",
+            (rec.units_sold, rec.sale_date, rec.sku_id),
         )
-        if rec.deduct_on_hand and rec.units_sold > 0:
-            conn.execute(
-                "UPDATE skus SET on_hand_qty = GREATEST(0, on_hand_qty - %s) WHERE id = %s",
-                (rec.units_sold, rec.sku_id),
-            )
-            conn.execute(
-                """
-                INSERT INTO inventory_movements (sku_id, movement_type, delta_on_hand, delta_on_order, actor_email, notes)
-                VALUES (%s, 'SALE_DEDUCTION', %s, 0, %s, %s)
-                """,
-                (rec.sku_id, -rec.units_sold, actor.email, f"Sale on {rec.sale_date.isoformat()}"),
-            )
+        _record_movement(
+            conn,
+            actor,
+            rec.sku_id,
+            "SALE_DEDUCTION" if change > 0 else "SALE_CORRECTION",
+            -change,
+            0,
+            f"Sale on {rec.sale_date.isoformat()}",
+        )
 
     _record_audit(
         conn,
@@ -805,7 +1001,7 @@ async def events_stream(request: Request) -> StreamingResponse:
             )
             yield f"event: connected\ndata: {init_payload}\n\n"
             while True:
-                if await request.is_disconnected():
+                if await request.is_disconnected() or time.time() >= claims.exp:
                     break
                 try:
                     msg = await asyncio.wait_for(queue.get(), timeout=15.0)

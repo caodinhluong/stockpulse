@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import timedelta
+from functools import lru_cache
 import math
 import os
 import random
@@ -9,9 +10,23 @@ import time
 from typing import Any, Dict, Iterator, List
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 
+from app.business_day import business_today
 from app.engine.auth import hash_password
+
+# Published in the README, so they only ever work while demo data is switched on.
+DEMO_USERS = {
+    "admin@stockpulse.dev": ("Nguyen Hoang Nam (Supply Director / CFO)", "SUPPLY_ADMIN", "Admin@2026"),
+    "planner@stockpulse.dev": ("Tran Minh Anh (Demand Planner)", "PLANNER", "Planner@2026"),
+    "viewer@stockpulse.dev": ("Le Gia Khanh (Executive Auditor)", "VIEWER", "Viewer@2026"),
+}
+
+
+@lru_cache
+def _demo_password_hash(email: str) -> str:
+    return hash_password(DEMO_USERS[email][2])
 
 
 def get_database_url() -> str:
@@ -22,7 +37,7 @@ def get_database_url() -> str:
 
 
 def auto_seed_enabled() -> bool:
-    return os.getenv("AUTO_SEED", "true").lower() == "true"
+    return os.getenv("AUTO_SEED", "false").lower() == "true"
 
 
 @contextmanager
@@ -39,6 +54,9 @@ def get_conn() -> Iterator[psycopg.Connection]:
 
 
 SCHEMA_DDL = """
+-- Two API processes starting together must not run the upgrade below at the same time.
+SELECT pg_advisory_xact_lock(hashtext('stockpulse-schema'));
+
 CREATE SEQUENCE IF NOT EXISTS po_code_seq START WITH 1000 INCREMENT BY 1;
 
 CREATE TABLE IF NOT EXISTS users (
@@ -128,6 +146,54 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+
+-- ponytail: keys are never purged; one small row per commit. Delete old rows here if it ever matters.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    actor_email TEXT NOT NULL,
+    key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    response JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (actor_email, key)
+);
+
+-- units_deducted is how much of a day's sales has been taken out of stock, so that sending a day
+-- again or correcting it moves stock by the difference only. Runs once, on the first start after an upgrade.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'sales_daily' AND column_name = 'units_deducted'
+    ) THEN
+        RETURN;
+    END IF;
+
+    ALTER TABLE sales_daily ADD COLUMN units_deducted INT NOT NULL DEFAULT 0;
+
+    -- Earlier deductions are only known from the note of their movement. A day deducted twice gets its
+    -- surplus back when it is next sent. Where stock was cut off at zero the note overstates what was
+    -- taken, which nothing recorded: correcting such a day downwards gives back too much.
+    UPDATE sales_daily d
+    SET units_deducted = m.units
+    FROM (
+        SELECT sku_id, notes, -SUM(delta_on_hand) AS units
+        FROM inventory_movements
+        WHERE movement_type = 'SALE_DEDUCTION'
+        GROUP BY sku_id, notes
+    ) m
+    WHERE m.sku_id = d.sku_id AND m.notes = 'Sale on ' || to_char(d.sale_date, 'YYYY-MM-DD');
+
+    -- The ledger had no starting balance and could differ from stock; from here on it adds up.
+    INSERT INTO inventory_movements (sku_id, movement_type, delta_on_hand, delta_on_order, actor_email, notes)
+    SELECT s.id, 'OPENING_BALANCE', s.on_hand_qty - m.on_hand, s.on_order_qty - m.on_order, 'system',
+           'Brings the ledger in line with stock'
+    FROM skus s
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(SUM(delta_on_hand), 0) AS on_hand, COALESCE(SUM(delta_on_order), 0) AS on_order
+        FROM inventory_movements WHERE sku_id = s.id
+    ) m
+    WHERE s.on_hand_qty <> m.on_hand OR s.on_order_qty <> m.on_order;
+END $$;
 """
 
 
@@ -330,9 +396,8 @@ def seed_demo_data(force: bool = False) -> None:
         u_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
         if not u_cnt or int(u_cnt["cnt"]) == 0:
             demo_users = [
-                ("admin@stockpulse.dev", "Nguyen Hoang Nam (Supply Director / CFO)", "SUPPLY_ADMIN", hash_password("Admin@2026")),
-                ("planner@stockpulse.dev", "Tran Minh Anh (Demand Planner)", "PLANNER", hash_password("Planner@2026")),
-                ("viewer@stockpulse.dev", "Le Gia Khanh (Executive Auditor)", "VIEWER", hash_password("Viewer@2026")),
+                (email, full_name, role, _demo_password_hash(email))
+                for email, (full_name, role, _password) in DEMO_USERS.items()
             ]
             with conn.cursor() as cur:
                 cur.executemany(
@@ -345,7 +410,7 @@ def seed_demo_data(force: bool = False) -> None:
             return
 
         rng = random.Random(20261222)
-        today = date.today()
+        today = business_today()
         start_day = today - timedelta(days=179)
 
         sku_ids_by_code: Dict[str, int] = {}
@@ -377,6 +442,13 @@ def seed_demo_data(force: bool = False) -> None:
             ).fetchone()
             sku_id = int(row["id"])
             sku_ids_by_code[sku["sku_code"]] = sku_id
+            conn.execute(
+                """
+                INSERT INTO inventory_movements (sku_id, movement_type, delta_on_hand, delta_on_order, actor_email, notes)
+                VALUES (%s, 'OPENING_BALANCE', %s, %s, 'system', 'Demo data')
+                """,
+                (sku_id, sku["on_hand_qty"], sku["on_order_qty"]),
+            )
 
             kind, base_d, slope, param = sku["profile"]
             batch = []
@@ -461,12 +533,17 @@ def seed_demo_data(force: bool = False) -> None:
 
 
 def reset_and_reseed() -> None:
+    """Wipe everything and seed again. For tests, so it refuses any database not named for them."""
+    name = str(conninfo_to_dict(get_database_url()).get("dbname", ""))
+    if not name.endswith("_test"):
+        raise RuntimeError(f"Refusing to wipe database '{name}': its name does not end in '_test'.")
     init_db(retries=5, delay_sec=0.5)
     with get_conn() as conn:
         conn.execute(
             """
             TRUNCATE TABLE
                 audit_logs,
+                idempotency_keys,
                 inventory_movements,
                 purchase_order_items,
                 purchase_orders,

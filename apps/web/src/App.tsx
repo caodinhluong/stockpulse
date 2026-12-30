@@ -17,13 +17,13 @@ import {
 import AuthGate from "./components/AuthGate";
 import ForecastChart from "./components/ForecastChart";
 import {
+  ApiError,
   approvePO,
-  buildSseUrl,
   cancelPO,
   clearSession,
-  commitOptimizedPO,
   downloadCsv,
   fetchAuditLogs,
+  fetchHealth,
   fetchMe,
   fetchOverview,
   fetchPurchaseOrders,
@@ -31,11 +31,16 @@ import {
   fmtVND,
   getStoredSession,
   ingestSale,
+  newCommit,
+  onSessionExpired,
   optimizePO,
   receivePO,
+  sendCommit,
   simulateShock,
+  streamEvents,
   type AuditLogDTO,
   type AuthSession,
+  type CommitAttempt,
   type ForecastResponse,
   type OverviewResponse,
   type PoOptimizeResponse,
@@ -49,10 +54,6 @@ import {
   riskBadgeClass,
 } from "./lib/stockpulse-helpers";
 
-function todayISO(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
 export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [booting, setBooting] = useState(true);
@@ -65,6 +66,8 @@ export default function App() {
 
   const [budgetM, setBudgetM] = useState<number>(500);
   const [poPlan, setPoPlan] = useState<PoOptimizeResponse | null>(null);
+  // An order that got no answer: it may or may not have gone through
+  const [unanswered, setUnanswered] = useState<CommitAttempt | null>(null);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrderDTO[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogDTO[]>([]);
 
@@ -86,6 +89,8 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const refreshSeqRef = useRef(0);
+  const refreshAllRef = useRef(async () => {});
+  const loadFailedRef = useRef(false);
   const sseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const canPlan = canPlanOrReceive(session?.user.role);
@@ -101,6 +106,8 @@ export default function App() {
         optimizePO(budgetM * 1_000_000),
       ]);
       if (seq !== refreshSeqRef.current) return;
+      if (loadFailedRef.current) setBanner(null);
+      loadFailedRef.current = false;
       setOverview(ov);
       setPurchaseOrders(pos);
       setPoPlan(plan);
@@ -119,14 +126,20 @@ export default function App() {
       }
     } catch (e) {
       if (seq !== refreshSeqRef.current) return;
+      loadFailedRef.current = true;
       setBanner({
         kind: "err",
         text: e instanceof Error ? e.message : "Unable to load StockPulse API",
       });
     }
   }, [session, cellFilter, budgetM]);
+  refreshAllRef.current = refreshAll;
 
   useEffect(() => {
+    onSessionExpired(() => {
+      handleLogout();
+      setBanner(null);
+    });
     const saved = getStoredSession();
     if (!saved) {
       setBooting(false);
@@ -146,28 +159,27 @@ export default function App() {
       setSseState("OFFLINE");
       return;
     }
-    setSseState("CONNECTING");
-    const es = new EventSource(buildSseUrl(session.token));
-    es.addEventListener("connected", () => setSseState("LIVE"));
-    es.addEventListener("stockpulse_event", (ev) => {
-      setSseState("LIVE");
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
-        if (parsed?.message) setLastLiveMsg(`${parsed.eventType}: ${parsed.message}`);
-      } catch {
-        // ignore
+    const stream = new AbortController();
+    let connections = 0;
+    streamEvents(stream.signal, setSseState, ({ event, data }) => {
+      if (event === "stockpulse_event") {
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed?.message) setLastLiveMsg(`${parsed.eventType}: ${parsed.message}`);
+        } catch {
+          // ignore
+        }
+      } else if (++connections === 1 && !loadFailedRef.current) {
+        return; // The first load is already under way; later connections may have missed events.
       }
       if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
-      sseTimerRef.current = setTimeout(() => {
-        refreshAll();
-      }, 120);
+      sseTimerRef.current = setTimeout(() => refreshAllRef.current(), 120);
     });
-    es.onerror = () => setSseState("OFFLINE");
     return () => {
       if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
-      es.close();
+      stream.abort();
     };
-  }, [session, refreshAll]);
+  }, [session]);
 
   useEffect(() => {
     if (session) refreshAll();
@@ -188,25 +200,33 @@ export default function App() {
     setPurchaseOrders([]);
     setAuditLogs([]);
     setShockResult(null);
+    setUnanswered(null);
     setBanner(null);
     setLastLiveMsg(null);
   };
 
   const handleLogSale = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedSkuId) return;
+    if (!selectedSkuId || !overview) return;
     setBusy(true);
     setBanner(null);
     try {
+      // The page may have been left open past midnight, and this total belongs to the day it shows
+      const { business_date: today } = await fetchHealth();
+      if (today !== overview.business_date) {
+        await refreshAll();
+        setBanner({ kind: "err", text: `It is now ${today}. Check the total for that day and save it again.` });
+        return;
+      }
       await ingestSale({
         sku_id: selectedSkuId,
-        sale_date: todayISO(),
+        sale_date: overview.business_date,
         units_sold: saleUnits,
         deduct_on_hand: deductOnHand,
       });
       setBanner({
         kind: "ok",
-        text: `Ingested ${saleUnits} sold unit(s) into TimescaleDB hypertable for SKU #${selectedSkuId}.`,
+        text: `Saved ${saleUnits} sold on ${overview.business_date} for SKU #${selectedSkuId}.`,
       });
       await refreshAll();
       const refreshedFc = await fetchSkuForecast(selectedSkuId, horizon);
@@ -219,22 +239,27 @@ export default function App() {
   };
 
   const handleCommitPO = async () => {
+    if (!poPlan) return;
+    const attempt =
+      unanswered ??
+      newCommit(poPlan, `Committed from ${poPlan.cash_budget_vnd / 1_000_000}M VND CFO Cash Optimizer`);
     setBusy(true);
     setBanner(null);
     try {
-      const res = await commitOptimizedPO(
-        budgetM * 1_000_000,
-        `Committed from ${budgetM}M VND CFO Cash Optimizer`
-      );
+      const res = await sendCommit(attempt);
+      setUnanswered(null);
       const codes = res.purchase_orders.map((p) => p.po_code).join(", ");
       setBanner({
         kind: "ok",
         text: `Committed ${res.created_count} supplier PO(s): ${codes} (on_order_qty incremented atomically).`,
       });
-      await refreshAll();
       setActiveTab("orders");
+      await refreshAll();
     } catch (err) {
+      const refused = err instanceof ApiError && err.status < 500;
+      setUnanswered(refused ? null : attempt);
       setBanner({ kind: "err", text: err instanceof Error ? err.message : "PO commit failed" });
+      await refreshAll();
     } finally {
       setBusy(false);
     }
@@ -490,6 +515,9 @@ export default function App() {
               <div className="mt-1 text-xl font-extrabold text-white">
                 {fmtVND(overview.summary.total_inventory_value_vnd)}
               </div>
+              <div className="mt-1 text-[10px] text-slate-500" data-testid="sales-as-of">
+                Sales up to {overview.summary.sales_as_of}
+              </div>
             </div>
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4">
               <div className="flex items-center justify-between text-[11px] text-rose-300">
@@ -709,7 +737,7 @@ export default function App() {
                     ) : (
                       <form onSubmit={handleLogSale} className="mt-2.5 flex flex-wrap items-center gap-3">
                         <div className="flex items-center gap-2 text-xs text-slate-300">
-                          <span>Units Sold ({todayISO()}):</span>
+                          <span>Total sold on {overview?.business_date}:</span>
                           <input
                             type="number"
                             data-testid="input-sale-units"
@@ -782,11 +810,41 @@ export default function App() {
                     className="mt-2 w-full accent-emerald-500"
                   />
                 </div>
-                {canPlan && poPlan.approved_orders.length > 0 && (
+                {canPlan && unanswered && (
+                  <div className="max-w-xs space-y-2 text-[11px] text-amber-200" data-testid="commit-unanswered">
+                    <p>
+                      The last order got no answer and may have gone through. Sending it again will not order twice.
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        data-testid="btn-resend-po"
+                        disabled={busy}
+                        onClick={handleCommitPO}
+                        className="rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-amber-500 disabled:opacity-50"
+                      >
+                        Send It Again
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setUnanswered(null);
+                          setActiveTab("orders");
+                        }}
+                        className="rounded-xl border border-slate-700 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        Drop It &amp; Check Orders
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {canPlan && !unanswered && poPlan.approved_orders.length > 0 && (
                   <button
                     type="button"
                     data-testid="btn-commit-po"
-                    disabled={busy}
+                    // Not while the plan on screen is still the one for the previous budget
+                    disabled={busy || poPlan.cash_budget_vnd !== budgetM * 1_000_000}
                     onClick={handleCommitPO}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white shadow-lg transition hover:bg-emerald-500 disabled:opacity-50"
                   >
