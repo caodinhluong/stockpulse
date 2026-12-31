@@ -2,8 +2,18 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import math
-from typing import Dict, List, Sequence, Tuple
+from statistics import quantiles
+from typing import Dict, List, Optional, Sequence, Tuple
 
+# (p10, expected, p90) of one day
+Day = Tuple[Optional[float], float, Optional[float]]
+
+INTERMITTENT_ZERO_RATIO = 0.35
+# With fewer days the range is far too narrow: after one week only 7 of 10 days fall inside, after two days 3.
+MIN_RANGE_HISTORY_DAYS = 28
+# How much the range widens per day ahead. Measured by forecasting from past dates of steady, wavy, volatile,
+# Poisson and drifting demand: 78-85% of the days fell inside p10-p90. A test repeats a part of that.
+VARIANCE_GROWTH_PER_DAY = 0.02
 
 def _fit_holt_winters_additive(
     series: Sequence[float],
@@ -54,98 +64,114 @@ def _fit_holt_winters_additive(
     return forecasts, residuals
 
 
-def _fit_croston_sba(series: Sequence[float], horizon: int = 30, alpha: float = 0.2) -> Tuple[List[float], List[float]]:
-    """
-    Syntetos-Boylan Approximation (Croston-SBA) for intermittent / lumpy demand SKUs
-    where >= 35% of days record zero units sold.
-    """
+def _croston_sba_rate(series: Sequence[float], alpha: float = 0.2) -> float:
+    """Average units per day by the Syntetos-Boylan Approximation, for SKUs that sell nothing on many days."""
     non_zero = [(i, float(v)) for i, v in enumerate(series) if v > 0]
     if not non_zero:
-        return [0.0] * horizon, [0.0] * len(series)
+        return 0.0
 
-    z = non_zero[0][1]  # demand size estimate
-    p = max(1.0, float(non_zero[0][0] + 1))  # inter-demand interval estimate
-    last_idx = non_zero[0][0]
-    residuals: List[float] = []
-
+    last_idx, z = non_zero[0]  # z: demand size estimate
+    p = float(last_idx + 1)  # inter-demand interval estimate
     for idx, val in non_zero[1:]:
-        interval = float(idx - last_idx)
-        pred_rate = (1.0 - alpha / 2.0) * (z / max(1.0, p))
-        residuals.append(val - pred_rate)
         z = alpha * val + (1.0 - alpha) * z
-        p = alpha * interval + (1.0 - alpha) * p
+        p = alpha * (idx - last_idx) + (1.0 - alpha) * p
         last_idx = idx
+    return (1.0 - alpha / 2.0) * (z / p)
 
-    rate = max(0.0, (1.0 - alpha / 2.0) * (z / max(1.0, p)))
-    return [round(rate, 2)] * horizon, residuals
+
+def _p10_p90(values: Sequence[float]) -> Tuple[float, float]:
+    deciles = quantiles(values, n=10, method="inclusive")
+    return round(deciles[0], 2), round(deciles[-1], 2)
+
+
+def _fit(series: Sequence[float], horizon: int) -> Tuple[str, List[Day]]:
+    """Chooses the model from this series alone. Returns its name and the days ahead."""
+    enough = len(series) >= MIN_RANGE_HISTORY_DAYS
+    if _zero_ratio(series) >= INTERMITTENT_ZERO_RATIO:
+        # Single days are nothing or a whole sale, never the average, so their range is that of past days.
+        rate = round(_croston_sba_rate(series), 2)
+        low, high = _p10_p90(series) if enough else (None, None)
+        return "Croston-SBA (Intermittent)", [(low, rate, high)] * horizon
+
+    expected, residuals = _fit_holt_winters_additive(series, horizon=horizon)
+    name = "Holt-Winters Seasonal (P=7)"
+    if not enough:
+        return name, [(None, value, None) for value in expected]
+
+    low, high = _p10_p90(residuals)
+    # Demand that keeps speeding up errs to one side only; the range still includes the expected units
+    low, high = min(low, 0.0), max(high, 0.0)
+    days: List[Day] = []
+    for h, value in enumerate(expected, start=1):
+        widen = math.sqrt(1.0 + VARIANCE_GROWTH_PER_DAY * h)
+        days.append((round(max(0.0, value + low * widen), 2), value, round(max(0.0, value + high * widen), 2)))
+    return name, days
+
+
+def _zero_ratio(series: Sequence[float]) -> float:
+    return sum(1 for q in series if q <= 0) / max(1, len(series))
 
 
 def forecast_sku_demand(
     dates: Sequence[date],
     quantities: Sequence[float],
     horizon: int = 30,
+    skip_days: int = 0,
 ) -> Dict[str, object]:
     """
-    Selects between Holt-Winters Seasonal Smoothing and Croston-SBA based on intermittency,
-    performs a 14-day out-of-sample backtest (WAPE + MAE), and generates horizon-day forecasts
-    with 90% prediction bands (p10 / p50 / p90).
+    Selects between Holt-Winters Seasonal Smoothing and Croston-SBA based on intermittency, checks it on
+    the last days of the history (left out of the fit), and forecasts the expected units of each day with
+    the range that 8 of 10 days should fall in (p10 to p90).
+
+    The expected units are an average. On a SKU that rarely sells they can lie above p90, which is then 0.
+    p10 and p90 are None with less than 4 weeks of history.
+
+    The horizon starts skip_days after the day following the history, for sales that are reported late.
     """
     n = len(quantities)
-    zero_ratio = sum(1 for q in quantities if q <= 0) / max(1, n)
-    model_name = "Croston-SBA (Intermittent)" if zero_ratio >= 0.35 else "Holt-Winters Seasonal (P=7)"
+    model_name, days = _fit(quantities, skip_days + horizon)
+    days = days[skip_days:]
 
-    # 1. Holdout 14-day backtest
-    holdout = 14 if n >= 42 else max(0, n // 5)
-    wape = 0.0
-    mae = 0.0
-    if holdout >= 7:
-        train = quantities[:-holdout]
+    # Backtest on the last 14 days, or on fewer (at least 7) of a history shorter than 6 weeks
+    holdout = 14 if n >= 42 else n // 5
+    if holdout < 7:
+        holdout = 0
+    backtest: Dict[str, object] = {
+        "backtest_days": holdout,
+        "backtest_forecast_units": None,
+        "backtest_actual_units": None,
+        "mae_units": None,
+        "wape_pct": None,
+    }
+    if holdout:
         actuals = quantities[-holdout:]
-        if zero_ratio >= 0.35:
-            bt_preds, _ = _fit_croston_sba(train, horizon=holdout)
-        else:
-            bt_preds, _ = _fit_holt_winters_additive(train, horizon=holdout)
-
-        abs_err = sum(abs(a - p) for a, p in zip(actuals, bt_preds))
+        tested_model, tested = _fit(quantities[:-holdout], holdout)
+        predicted = [expected for _, expected, _ in tested]
+        abs_err = sum(abs(a - p) for a, p in zip(actuals, predicted))
         total_actual = sum(actuals)
-        mae = round(abs_err / holdout, 2)
-        wape = round((abs_err / total_actual) * 100.0, 1) if total_actual > 0 else 0.0
-
-    # 2. Full-series fit & forward forecast
-    if zero_ratio >= 0.35:
-        preds, residuals = _fit_croston_sba(quantities, horizon=horizon)
-    else:
-        preds, residuals = _fit_holt_winters_additive(quantities, horizon=horizon)
-
-    if residuals:
-        sigma = math.sqrt(sum(r * r for r in residuals) / len(residuals))
-    else:
-        sigma = 1.0
+        backtest["backtest_forecast_units"] = round(sum(predicted), 1)
+        backtest["backtest_actual_units"] = round(total_actual, 1)
+        backtest["mae_units"] = round(abs_err / holdout, 2)
+        # Day by day, an average is always far off a SKU that sells once a week; compare its totals instead.
+        if total_actual > 0 and tested_model.startswith("Holt-Winters"):
+            backtest["wape_pct"] = round((abs_err / total_actual) * 100.0, 1)
 
     last_date = dates[-1] if dates else date.today()
-    points: List[Dict[str, object]] = []
-    for h, p50 in enumerate(preds, start=1):
-        # Prediction interval widens modestly with sqrt(horizon)
-        spread = 1.645 * sigma * math.sqrt(1.0 + 0.06 * h)
-        p10 = round(max(0.0, p50 - spread), 2)
-        p90 = round(p50 + spread, 2)
-        points.append(
-            {
-                "date": (last_date + timedelta(days=h)).isoformat(),
-                "p10": p10,
-                "p50": p50,
-                "p90": p90,
-            }
-        )
-
+    total = sum(expected for _, expected, _ in days)
     return {
         "model": model_name,
         "horizon_days": horizon,
-        "backtest_days": holdout,
-        "wape_pct": wape,
-        "mae_units": mae,
-        "zero_demand_ratio": round(zero_ratio, 3),
-        "total_forecast_units": round(sum(preds), 1),
-        "avg_daily_forecast": round(sum(preds) / max(1, len(preds)), 2),
-        "points": points,
+        **backtest,
+        "zero_demand_ratio": round(_zero_ratio(quantities), 3),
+        "total_forecast_units": round(total, 1),
+        "avg_daily_forecast": round(total / max(1, horizon), 2),
+        "points": [
+            {
+                "date": (last_date + timedelta(days=h)).isoformat(),
+                "p10": p10,
+                "expected": expected,
+                "p90": p90,
+            }
+            for h, (p10, expected, p90) in enumerate(days, start=skip_days + 1)
+        ],
     }

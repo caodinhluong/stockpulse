@@ -35,6 +35,7 @@ import {
   onSessionExpired,
   optimizePO,
   receivePO,
+  setExpectedArrival,
   sendCommit,
   simulateShock,
   streamEvents,
@@ -50,6 +51,8 @@ import {
 import {
   canApproveOrAdmin,
   canPlanOrReceive,
+  deliveryNote,
+  plus,
   poStatusBadgeClass,
   riskBadgeClass,
 } from "./lib/stockpulse-helpers";
@@ -186,11 +189,18 @@ export default function App() {
   }, [session, refreshAll]);
 
   useEffect(() => {
-    if (!session || !selectedSkuId) return;
+    if (!session || !overview || !selectedSkuId) return;
+    let current = true;
     fetchSkuForecast(selectedSkuId, horizon)
-      .then(setForecast)
-      .catch((e) => setBanner({ kind: "err", text: e instanceof Error ? e.message : "Forecast error" }));
-  }, [session, selectedSkuId, horizon]);
+      .then((fc) => current && setForecast(fc))
+      .catch(
+        (e) => current && setBanner({ kind: "err", text: e instanceof Error ? e.message : "Forecast error" })
+      );
+    return () => {
+      current = false;
+    };
+    // overview: sales, deliveries and their dates change the projection too
+  }, [session, overview, selectedSkuId, horizon]);
 
   const handleLogout = () => {
     clearSession();
@@ -229,8 +239,6 @@ export default function App() {
         text: `Saved ${saleUnits} sold on ${overview.business_date} for SKU #${selectedSkuId}.`,
       });
       await refreshAll();
-      const refreshedFc = await fetchSkuForecast(selectedSkuId, horizon);
-      setForecast(refreshedFc);
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : "Sale ingest failed" });
     } finally {
@@ -272,11 +280,27 @@ export default function App() {
       const res = await approvePO(poId);
       setBanner({
         kind: "ok",
-        text: `CFO/Admin approved ${res.po_code} — now ready for warehouse goods receipt.`,
+        text: `CFO/Admin approved ${res.po_code}. It is expected on ${res.expected_arrival_date}.`,
       });
       await refreshAll();
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : "Approve failed" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSetArrival = async (e: React.FormEvent<HTMLFormElement>, poId: number) => {
+    e.preventDefault();
+    const date = String(new FormData(e.currentTarget).get("date"));
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await setExpectedArrival(poId, date);
+      setBanner({ kind: "ok", text: `${res.po_code} is now expected on ${res.expected_arrival_date}.` });
+      await refreshAll();
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : "Changing the date failed" });
     } finally {
       setBusy(false);
     }
@@ -349,7 +373,7 @@ export default function App() {
   if (booting) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-950 text-xs text-slate-400">
-        Initializing StockPulse v2.0...
+        Initializing StockPulse...
       </div>
     );
   }
@@ -370,7 +394,7 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-base font-bold text-white">StockPulse</h1>
                 <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
-                  v2.0 • Polars + DuckDB + TimescaleDB
+                  Polars + DuckDB + TimescaleDB
                 </span>
                 <span
                   data-testid="sse-status"
@@ -597,7 +621,7 @@ export default function App() {
                           </div>
                           <div className="mt-0.5 text-[9px] text-slate-400">
                             {cell[0] === "A" ? "Top 80%" : cell[0] === "B" ? "Mid 15%" : "Tail 5%"}{" "}
-                            • {cell[1] === "X" ? "Stable" : cell[1] === "Y" ? "Seasonal" : "Erratic"}
+                            • {cell[1] === "X" ? "Stable" : cell[1] === "Y" ? "Variable" : "Erratic"}
                           </div>
                         </button>
                       );
@@ -609,6 +633,7 @@ export default function App() {
               <div className="space-y-2">
                 {overview.skus.map((sku) => {
                   const selected = sku.id === selectedSkuId;
+                  const delivery = deliveryNote(sku);
                   return (
                     <button
                       key={sku.id}
@@ -654,7 +679,7 @@ export default function App() {
                           Cover:{" "}
                           <strong
                             className={
-                              sku.days_of_supply <= sku.lead_time_days
+                              sku.days_until_empty <= sku.lead_time_days
                                 ? "text-rose-400"
                                 : "text-slate-200"
                             }
@@ -663,6 +688,14 @@ export default function App() {
                           </strong>
                         </span>
                       </div>
+                      {delivery && (
+                        <div
+                          data-testid={`sku-delivery-${sku.sku_code}`}
+                          className={`mt-1 text-[11px] ${delivery.bad ? "text-rose-300" : "text-sky-300"}`}
+                        >
+                          {delivery.text}
+                        </div>
+                      )}
                     </button>
                   );
                 })}
@@ -787,8 +820,8 @@ export default function App() {
                   Working-Capital Constrained Purchase Order Optimizer
                 </h2>
                 <p className="mt-1 max-w-2xl text-xs text-slate-400">
-                  Maximizes <strong>Gross Margin Protected per VND</strong> inside the CFO&apos;s
-                  cash ceiling while respecting supplier MOQs — then commits real supplier POs
+                  Spreads the budget over the suggested orders by <strong>urgency, ABC class and
+                  margin</strong>, in whole supplier MOQ lots — then commits real supplier POs
                   atomically.
                 </p>
               </div>
@@ -969,6 +1002,45 @@ export default function App() {
                           Created by {po.created_by}
                           {po.approved_by ? ` • Approved by ${po.approved_by}` : ""}
                         </div>
+                        {po.status === "APPROVED" && (
+                          <form
+                            // A new date from the server replaces what the field holds
+                            key={po.expected_arrival_date}
+                            onSubmit={(e) => handleSetArrival(e, po.id)}
+                            className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-300"
+                          >
+                            <span data-testid={`po-arrival-${po.po_code}`}>
+                              Expected <strong>{po.expected_arrival_date ?? "(no date)"}</strong>
+                              {po.expected_arrival_date &&
+                                overview &&
+                                po.expected_arrival_date < overview.business_date && (
+                                  <strong className="ml-1 text-rose-300">OVERDUE</strong>
+                                )}
+                            </span>
+                            {canPlan && (
+                              <>
+                                <input
+                                  type="date"
+                                  name="date"
+                                  required
+                                  aria-label={`New arrival date of ${po.po_code}`}
+                                  data-testid={`input-arrival-${po.po_code}`}
+                                  min={overview?.business_date}
+                                  defaultValue={po.expected_arrival_date ?? ""}
+                                  className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-white [color-scheme:dark]"
+                                />
+                                <button
+                                  type="submit"
+                                  data-testid={`btn-arrival-${po.po_code}`}
+                                  disabled={busy}
+                                  className="rounded-lg border border-slate-700 px-2 py-1 font-semibold hover:bg-slate-800 disabled:opacity-50"
+                                >
+                                  Change Date
+                                </button>
+                              </>
+                            )}
+                          </form>
+                        )}
                         {po.notes && (
                           <div className="mt-1 text-[11px] text-slate-500">{po.notes}</div>
                         )}
@@ -1100,13 +1172,15 @@ export default function App() {
                         {shockResult.impact.shocked_stockout_imminent} SKUs
                       </div>
                       <div className="text-[10px] text-rose-200">
-                        +{shockResult.impact.delta_stockout_imminent} vs baseline
+                        {plus(shockResult.impact.delta_stockout_imminent)}
+                        {shockResult.impact.delta_stockout_imminent} vs baseline
                       </div>
                     </div>
                     <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3.5">
                       <div className="text-[11px] text-amber-300">Additional Safety Stock</div>
                       <div className="mt-1 text-2xl font-extrabold text-amber-300">
-                        +{shockResult.impact.delta_safety_stock_units} u
+                        {plus(shockResult.impact.delta_safety_stock_units)}
+                        {shockResult.impact.delta_safety_stock_units} u
                       </div>
                     </div>
                     <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
@@ -1115,7 +1189,8 @@ export default function App() {
                         data-testid="shock-cash-delta"
                         className="mt-1 text-xl font-extrabold text-white"
                       >
-                        +{fmtVND(shockResult.impact.delta_cash_shock_vnd)}
+                        {plus(shockResult.impact.delta_cash_shock_vnd)}
+                        {fmtVND(shockResult.impact.delta_cash_shock_vnd)}
                       </div>
                     </div>
                     <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
@@ -1140,8 +1215,8 @@ export default function App() {
                           <span className="text-slate-400">
                             {s.baseline_risk} → <strong className="text-rose-300">{s.shocked_risk}</strong>
                           </span>
-                          <span className="text-amber-300">+{s.delta_safety_stock} SS</span>
-                          <span className="text-white">+{fmtVND(s.delta_po_cost_vnd)}</span>
+                          <span className="text-amber-300">{plus(s.delta_safety_stock)}{s.delta_safety_stock} SS</span>
+                          <span className="text-white">{plus(s.delta_po_cost_vnd)}{fmtVND(s.delta_po_cost_vnd)}</span>
                         </div>
                       </div>
                     ))}

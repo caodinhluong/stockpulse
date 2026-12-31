@@ -10,7 +10,7 @@ Running 2.0 showed that ordering the suggested plan led to another suggestion fo
 
 ## Decisions
 
-1. **One replenishment rule.** `replenishment()` is used by the live figures and the simulator. It looks at stock on hand plus on order. A SKU whose shelf runs out before a new order could arrive is still shown as `STOCKOUT_IMMINENT` when enough is on order, because orders have no arrival date yet.
+1. **One replenishment rule.** `replenishment()` is used by the live figures and the simulator. It looks at stock on hand plus on order. A SKU whose shelf runs out before a new order could arrive is still shown as `STOCKOUT_IMMINENT` when enough is on order, because orders have no arrival date yet (changed by ADR-004).
 2. **A missing day is a day without sales, but not at the end.** Point-of-sale exports leave out days without sales, so gaps count as zero. The last days are different: a SKU without a record there may simply not have been entered yet. Up to 7 days are therefore left out, and only a longer silence counts as no demand. The price is that a SKU which really stops selling is noticed a week later.
 3. **A sales record is the total of a day.** The alternative, adding up single sales, needs an identifier per sale that the form and the batch format do not have. `units_deducted` remembers what a day has already taken out of stock, so a repeated or corrected record moves stock by the difference. Selling more than is in stock is refused with `409` instead of being cut off at zero; the sale can still be recorded without touching stock.
 4. **Two guards against ordering twice.** An `Idempotency-Key` covers one person repeating a request. `expected_on_order_qty` covers two people ordering the same plan: the second is told to look at the new plan. The web app sends exactly the plan on screen; when it gets no answer, it only offers to send the same order again.
@@ -21,5 +21,5 @@ Running 2.0 showed that ordering the suggested plan led to another suggestion fo
 
 ## Consequences
 
-- Existing databases are upgraded once, on the first start, inside the schema statement in `db.py`. This is the last change to be made that way; further ones need a migration tool.
+- Existing databases are upgraded once, on the first start, inside the schema statement in `db.py`. This is the last change to be made that way; further ones need a migration tool (added in ADR-004).
 - API clients have to send `cash_budget_vnd` with every commit and may no longer pass the token in the address.

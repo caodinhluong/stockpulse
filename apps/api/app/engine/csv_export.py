@@ -44,12 +44,12 @@ def export_skus_csv(enriched_skus: Iterable[Dict[str, Any]]) -> str:
             escape_csv_cell(s.get("suggested_po_cost_vnd")),
         ]
         lines.append(",".join(cols))
-    return "\n".join(lines) + "\n"
+    return "\r\n".join(lines) + "\r\n"
 
 
 def export_purchase_orders_csv(orders: Iterable[Dict[str, Any]]) -> str:
     lines = [
-        "po_code,supplier_name,status,total_units,total_cost_vnd,created_by,approved_by,created_at,received_at"
+        "po_code,supplier_name,status,total_units,total_cost_vnd,created_by,approved_by,created_at,received_at,expected_arrival_date"
     ]
     for po in orders:
         cols = [
@@ -62,6 +62,7 @@ def export_purchase_orders_csv(orders: Iterable[Dict[str, Any]]) -> str:
             escape_csv_cell(po.get("approved_by") or ""),
             escape_csv_cell(po.get("created_at")),
             escape_csv_cell(po.get("received_at") or ""),
+            escape_csv_cell(po.get("expected_arrival_date") or ""),
         ]
         lines.append(",".join(cols))
-    return "\n".join(lines) + "\n"
+    return "\r\n".join(lines) + "\r\n"

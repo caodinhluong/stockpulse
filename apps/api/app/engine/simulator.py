@@ -14,7 +14,7 @@ def simulate_supply_shock(
     """
     What-If supply-chain stress simulator:
     Applies supplier lead-time expansion (e.g. port congestion 1.5x) and demand surge
-    (e.g. peak campaign 1.3x) across all SKUs, computing incremental safety stock,
+    (e.g. peak campaign 1.3x) across all SKUs, orders on their way included, computing incremental safety stock,
     newly endangered SKUs, and CFO working-capital shock.
     """
     lt_mult = max(0.5, min(3.0, float(lead_time_multiplier)))
@@ -41,6 +41,7 @@ def simulate_supply_shock(
             on_hand=int(sku["on_hand_qty"]),
             on_order=int(sku["on_order_qty"]),
             moq=int(sku["moq"]),
+            arrivals=[(a["days_ahead"] * lt_mult, a["units"]) for a in sku["arrivals"]],
         )
         shocked_risk = plan["risk_status"]
         unit_cost = int(sku["unit_cost_vnd"])

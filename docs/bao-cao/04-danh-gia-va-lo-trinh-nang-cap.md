@@ -122,7 +122,9 @@
 
 ### Đợt 1 — Sửa đúng và an toàn
 
-> **Tình trạng 2026-12-30:** xong 1.1 đến 1.5 và 1.7, phần lớn 1.8; còn 1.6, 1.9 và BUG-25. Xem [kết quả đợt 1](05-ket-qua-nang-cap-dot-1.md).
+> **Tình trạng 2026-12-30:** xong 1.1 đến 1.5 và 1.7, phần lớn 1.8. Xem [kết quả đợt 1](05-ket-qua-nang-cap-dot-1.md).
+>
+> **Tình trạng 2026-12-31:** xong nốt 1.6, 1.9 và BUG-25. Xem [kết quả đợt 2](06-ket-qua-nang-cap-dot-2.md).
 
 | # | Hạng mục | Mục tiêu | File ảnh hưởng | Cách làm tóm tắt | Tiêu chí hoàn thành | Độ lớn | Phụ thuộc |
 |---|---|---|---|---|---|---|---|
@@ -137,6 +139,8 @@
 | 1.9 | Đồng bộ tài liệu | README/ADR nói đúng những gì mã làm | `README.md`, `docs/` | Sửa 17 dòng chưa đạt "ĐÚNG" ở mục 1 (12 dòng MỘT PHẦN, 5 dòng KHÔNG CÓ); thêm `LICENSE` | Rà lại bảng mục 1: không còn dòng nào khác "ĐÚNG" | S | 1.1–1.8 |
 
 ### Đợt 2 — Hoàn thiện nghiệp vụ và kiến trúc
+
+> **Tình trạng 2026-12-31:** đã có ngày giao dự kiến (một phần 2.2) và migration (một phần 2.1).
 
 | # | Hạng mục | Mục tiêu | File ảnh hưởng | Cách làm tóm tắt | Tiêu chí hoàn thành | Độ lớn | Phụ thuộc |
 |---|---|---|---|---|---|---|---|

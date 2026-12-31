@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.business_day import business_today
-from app.db import get_conn, init_db, reset_and_reseed
+from app.db import MIGRATIONS, get_conn, init_db, reset_and_reseed, seed_demo_data
 from app.engine.auth import needs_rehash, sign_jwt
 from app.main import app
 
@@ -75,6 +75,99 @@ def _plan_items(plan):
         {"sku_id": o["sku_id"], "ordered_qty": o["allocated_qty"], "expected_on_order_qty": o["on_order_qty"]}
         for o in plan["approved_orders"]
     ]
+
+
+def _in_days(days: int) -> str:
+    return (business_today() + timedelta(days=days)).isoformat()
+
+
+def _sku(client, headers, sku_id):
+    return next(s for s in client.get("/v1/overview", headers=headers).json()["skus"] if s["id"] == sku_id)
+
+
+def _reschedule(client, headers, po_id, day):
+    return client.post(f"/v1/po/{po_id}/expected-arrival", headers=headers, json={"expected_arrival_date": day})
+
+
+def test_approved_order_gets_an_arrival_date_that_decides_the_risk(client):
+    planner, admin = _signed_in(client), _signed_in(client, ADMIN)
+    with get_conn() as conn:  # 32.48 a day: four days on the shelf
+        conn.execute("UPDATE skus SET on_hand_qty = 130 WHERE id = 1")
+        conn.execute("UPDATE inventory_movements SET delta_on_hand = 130 WHERE sku_id = 1")
+        conn.execute("UPDATE skus SET lead_time_days = 11.2 WHERE id = 5")
+    body = dict(cash_budget_vnd=BIG_BUDGET, items=[{"sku_id": 1, "ordered_qty": 1500}, {"sku_id": 5, "ordered_qty": 100}])
+    po_id = _commit(client, planner, **body).json()["purchase_orders"][0]["id"]
+    # Nothing is on its way before the approval
+    assert _reschedule(client, planner, po_id, _in_days(2)).status_code == 409
+    assert _sku(client, planner, 1)["arrivals"] == []
+
+    # Both SKUs come in one delivery, so the slower one decides: 11.2 days, rounded up
+    approved = client.post(f"/v1/po/{po_id}/approve", headers=admin)
+    assert approved.json()["expected_arrival_date"] == _in_days(12)
+    sku = _sku(client, planner, 1)
+    assert sku["arrivals"] == [{"date": _in_days(12), "days_ahead": 12, "units": 1500}]
+    assert (sku["risk_status"], sku["projected_stockout_date"]) == ("STOCKOUT_IMMINENT", _in_days(4))
+
+    # The supplier can deliver sooner
+    assert _reschedule(client, planner, po_id, _in_days(2)).status_code == 200
+    sku = _sku(client, planner, 1)
+    assert sku["risk_status"] == "HEALTHY" and sku["projected_stockout_date"] == _in_days(50)
+    points = client.get("/v1/skus/1/forecast?horizon=7", headers=planner).json()["inventory_projection"]
+    assert all(p["projected_on_hand"] > 0 for p in points)
+    assert next(p for p in points if p["date"] == _in_days(2))["projected_on_hand"] > 1500
+    assert next(p for p in points if p["date"] == _in_days(1))["projected_on_hand"] < 130
+
+    listed = next(p for p in client.get("/v1/po", headers=planner).json()["purchase_orders"] if p["id"] == po_id)
+    assert listed["expected_arrival_date"] == _in_days(2)
+    logs = client.get("/v1/audit-logs", headers=admin).json()["logs"]
+    assert logs[0]["action"] == "PO_RESCHEDULED" and f"{_in_days(12)} -> {_in_days(2)}" in logs[0]["summary"]
+
+    # Once received it is stock, not a delivery
+    assert client.post(f"/v1/po/{po_id}/receive", headers=planner).status_code == 200
+    assert _sku(client, planner, 1)["arrivals"] == []
+    assert _reschedule(client, planner, po_id, _in_days(5)).status_code == 409
+
+
+def test_overdue_order_is_not_counted_on_until_it_gets_a_new_date(client):
+    planner = _signed_in(client)
+    with get_conn() as conn:
+        conn.execute("UPDATE purchase_orders SET expected_arrival_date = %s WHERE id = 1", (_in_days(-1),))
+    sku = _sku(client, planner, 4)
+    assert (sku["overdue_qty"], sku["arrivals"], sku["on_order_qty"]) == (40, [], 40)
+    assert _reschedule(client, planner, 1, _in_days(0)).status_code == 200
+    sku = _sku(client, planner, 4)
+    assert (sku["overdue_qty"], len(sku["arrivals"])) == (0, 1)
+
+
+def test_stock_projection_starts_today_when_sales_are_reported_late(client):
+    headers = _signed_in(client)
+    today = business_today()
+
+    def projection():
+        body = client.get("/v1/skus/4/forecast?horizon=14", headers=headers).json()
+        return body, [(p["date"], p["projected_on_hand"]) for p in body["inventory_projection"]]
+
+    body, rows = projection()  # Everything is in: from tomorrow on
+    assert (rows[0][0], len(rows), body["history"][-1]["units_sold"] is None) == (_in_days(1), 14, False)
+
+    # 320 on hand now, whatever was sold in the five days nobody has reported
+    with get_conn() as conn:
+        conn.execute("DELETE FROM sales_daily WHERE sale_date > %s", (today - timedelta(days=6),))
+    body, rows = projection()
+    assert (rows[0][0], len(rows)) == (_in_days(0), 14)
+    assert 300 < rows[0][1] < 320
+    assert [h["date"] for h in body["history"] if h["units_sold"] is None] == [_in_days(-i) for i in (5, 4, 3, 2, 1)]
+    assert body["forecast"]["points"][0]["date"] == _in_days(0)
+
+
+def test_arrival_date_is_checked_and_needs_a_planner(client):
+    planner = _signed_in(client)
+    for day in (_in_days(-1), _in_days(731), "soon", None):
+        assert _reschedule(client, planner, 1, day).status_code == 422
+    assert _reschedule(client, planner, 999, _in_days(1)).status_code == 404
+    viewer = _signed_in(client, ("viewer@stockpulse.dev", "Viewer@2026"))
+    assert _reschedule(client, viewer, 1, _in_days(1)).status_code == 403
+    assert str(_row("SELECT expected_arrival_date AS d FROM purchase_orders WHERE id = 1")["d"]) == _in_days(9)
 
 
 def test_committed_plan_is_not_suggested_again(client):
@@ -429,10 +522,45 @@ def test_plan_longer_than_a_page_can_be_committed(client):
     assert _commit(client, headers, cash_budget_vnd=BIG_BUDGET, items=items).status_code == 201
 
 
+def _back_to_release_2_0(conn):
+    conn.execute("DROP TABLE schema_migrations")
+    conn.execute("ALTER TABLE sales_daily DROP COLUMN units_deducted")
+    conn.execute("ALTER TABLE purchase_orders DROP COLUMN expected_arrival_date")
+
+
+def test_upgrade_dates_the_orders_already_on_their_way():
+    with get_conn() as conn:
+        conn.execute("DROP TABLE schema_migrations")
+        conn.execute("ALTER TABLE purchase_orders DROP COLUMN expected_arrival_date")
+        conn.execute("UPDATE purchase_orders SET approved_at = '2026-12-19 20:00+00'")
+        conn.execute("UPDATE purchase_orders SET status = 'CANCELLED' WHERE id = 2")
+    init_db()
+    # Approved on the 20th, Vietnamese time, and the keyboard takes 9 days. Order 2 is not coming any more.
+    assert str(_row("SELECT expected_arrival_date AS d FROM purchase_orders WHERE id = 1")["d"]) == "2026-12-29"
+    assert _row("SELECT expected_arrival_date AS d FROM purchase_orders WHERE id = 2")["d"] is None
+
+
+def test_each_migration_runs_once_even_when_two_processes_start_together():
+    files = sorted(f.name for f in MIGRATIONS.glob("*.sql"))
+    with get_conn() as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE name <> %s", (files[0],))
+        conn.execute("ALTER TABLE purchase_orders DROP COLUMN expected_arrival_date")
+    _at_once(4, lambda _i: init_db())
+    with get_conn() as conn:
+        assert [r["name"] for r in conn.execute("SELECT name FROM schema_migrations ORDER BY name")] == files
+
+
+def test_processes_starting_together_on_an_empty_database_seed_it_once():
+    with get_conn() as conn:
+        conn.execute("TRUNCATE users, skus, purchase_orders, sales_daily, inventory_movements, audit_logs RESTART IDENTITY CASCADE")
+    _at_once(3, lambda _i: seed_demo_data())
+    assert (_row("SELECT COUNT(*) AS n FROM users")["n"], _row("SELECT COUNT(*) AS n FROM skus")["n"], _po_count()) == (3, 12, 2)
+
+
 def test_upgrade_gives_back_what_the_previous_release_deducted_twice():
     today = business_today()
     with get_conn() as conn:
-        conn.execute("ALTER TABLE sales_daily DROP COLUMN units_deducted")
+        _back_to_release_2_0(conn)
         conn.execute("DELETE FROM inventory_movements")
         # A day entered as 20 and corrected to 5 took out 25
         conn.execute("UPDATE sales_daily SET units_sold = 5 WHERE sku_id = 2 AND sale_date = %s", (today,))
@@ -456,7 +584,7 @@ def test_upgrade_brings_the_ledger_in_line_and_knows_what_was_deducted():
     today = business_today()
     with get_conn() as conn:
         # As the previous release left it: no column, no opening balances, stock clamped at zero
-        conn.execute("ALTER TABLE sales_daily DROP COLUMN units_deducted")
+        _back_to_release_2_0(conn)
         conn.execute("DELETE FROM inventory_movements")
         conn.execute("UPDATE sales_daily SET units_sold = 12 WHERE sku_id = 1 AND sale_date = %s", (today,))
         conn.execute("UPDATE skus SET on_hand_qty = 153 WHERE id = 1")

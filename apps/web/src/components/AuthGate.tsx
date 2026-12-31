@@ -68,7 +68,7 @@ export default function AuthGate({ onAuthenticated }: AuthGateProps) {
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-xl font-bold text-white">StockPulse v2.0</h1>
+              <h1 className="text-xl font-bold text-white">StockPulse</h1>
               <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
                 Polars + DuckDB + TimescaleDB
               </span>

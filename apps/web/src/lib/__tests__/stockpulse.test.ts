@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  backtestText,
   canApproveOrAdmin,
   canPlanOrReceive,
+  deliveryNote,
   errorText,
   fmtVND,
   newKey,
@@ -69,6 +71,32 @@ describe("StockPulse RBAC & Supply Chain UI Helpers", () => {
       ])
     ).toBe("sale_date: must not be after today (2026-12-30); Field required");
     expect(errorText({})).toBe("The request was rejected.");
+  });
+
+  it("says how the backtest went, or that there was none", () => {
+    const run = {
+      backtest_days: 14,
+      backtest_forecast_units: 454.2,
+      backtest_actual_units: 485,
+      mae_units: 3.45,
+      wape_pct: 10,
+    };
+    expect(backtestText(run)).toBe(
+      "Backtest, last 14 days: forecast 454.2, sold 485 • MAE: 3.45 u/day • WAPE: 10%"
+    );
+    expect(backtestText({ ...run, wape_pct: null })).not.toContain("WAPE");
+    expect(backtestText({ ...run, backtest_days: 0 })).toContain("not enough history");
+  });
+
+  it("tells whether the next delivery comes in time", () => {
+    const sku = { on_order_qty: 40, overdue_qty: 0, arrivals: [], days_until_empty: 6 };
+    const at = (days_ahead: number) => [{ date: "2027-01-05", days_ahead, units: 40 }];
+    expect(deliveryNote({ ...sku, on_order_qty: 0 })).toBeNull();
+    expect(deliveryNote(sku)).toEqual({ text: "On order, no arrival date before approval", bad: false });
+    expect(deliveryNote({ ...sku, arrivals: at(5) })).toEqual({ text: "Next delivery 2027-01-05 (+40)", bad: false });
+    expect(deliveryNote({ ...sku, arrivals: at(6) })).toMatchObject({ bad: true });
+    expect(deliveryNote({ ...sku, days_until_empty: 0, arrivals: at(0) })).toMatchObject({ bad: false });
+    expect(deliveryNote({ ...sku, overdue_qty: 40 })?.text).toContain("40 units are overdue");
   });
 
   it("makes a new key every time", () => {

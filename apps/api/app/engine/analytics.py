@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import date, timedelta
 import math
 from typing import Any, Dict, List, Sequence, Tuple
@@ -60,8 +61,12 @@ def replenishment(
     on_hand: int,
     on_order: int,
     moq: int,
+    arrivals: Sequence[Tuple[float, int]] = (),
 ) -> Dict[str, Any]:
-    """Safety stock, reorder point, suggested order and risk of one SKU. The shock simulator uses it too."""
+    """
+    Safety stock, reorder point, suggested order and risk of one SKU. The shock simulator uses it too.
+    arrivals are the dated deliveries on their way, as (days from today, units), soonest first.
+    """
     safety_stock = math.ceil(
         z * math.sqrt(max(0.0, lead * (daily_std ** 2) + (daily ** 2) * (lead_std ** 2)))
     )
@@ -76,8 +81,15 @@ def replenishment(
     due = selling and (net_position <= rop or net_position / daily <= lead + 10)
     suggested = math.ceil(need / moq) * moq if due and need > 0 else 0
 
-    # Without an arrival date on orders, the shelf is judged by what is on it.
-    if days_of_supply <= lead:
+    # A delivery prolongs the cover only if it comes before the shelf is empty, or today.
+    days_until_empty = on_hand / daily if selling else 999.0
+    for day, units in arrivals:
+        if not selling or (day > 0 and day >= days_until_empty):
+            break
+        days_until_empty += units / daily
+
+    # An order placed now would come too late
+    if selling and round(days_until_empty, 1) <= lead:
         risk = "STOCKOUT_IMMINENT"
     elif selling and net_position <= rop:
         risk = "REORDER_NOW"
@@ -90,6 +102,7 @@ def replenishment(
         "safety_stock": safety_stock,
         "reorder_point": rop,
         "days_of_supply": days_of_supply,
+        "days_until_empty": round(min(days_until_empty, 999.0), 1),
         "suggested_order_qty": suggested,
         "risk_status": risk,
     }
@@ -99,6 +112,7 @@ def compute_abc_xyz_inventory_metrics(
     skus: List[Dict[str, Any]],
     sales_rows: List[Dict[str, Any]],
     as_of_date: date | None = None,
+    deliveries: Sequence[Dict[str, Any]] = (),
 ) -> Dict[str, Any]:
     """
     Vectorized Polars + DuckDB OLAP pipeline computing:
@@ -109,6 +123,9 @@ def compute_abc_xyz_inventory_metrics(
 
     Demand is measured over the 180 days up to the SKU's last report, or since it was listed or first
     sold if that is later. Days without a record count as nothing sold.
+
+    deliveries are the lines of approved orders (sku_id, expected_arrival_date, ordered_qty). One that is
+    overdue is not counted on until someone gives it a new date.
     """
     ref_date = as_of_date or business_today()
     last_day = sales_as_of(sales_rows, ref_date)
@@ -203,6 +220,15 @@ def compute_abc_xyz_inventory_metrics(
         ]
     )
 
+    arrivals: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
+    overdue: Dict[int, int] = defaultdict(int)
+    for line in sorted(deliveries, key=lambda d: d["expected_arrival_date"]):
+        days_ahead = (line["expected_arrival_date"] - ref_date).days
+        if days_ahead < 0:
+            overdue[line["sku_id"]] += line["ordered_qty"]
+        else:
+            arrivals[line["sku_id"]].append((days_ahead, line["ordered_qty"]))
+
     matrix_counts: Dict[str, int] = {
         f"{a}{x}": 0 for a in ("A", "B", "C") for x in ("X", "Y", "Z")
     }
@@ -255,11 +281,12 @@ def compute_abc_xyz_inventory_metrics(
             on_hand=on_hand,
             on_order=on_order,
             moq=moq,
+            arrivals=arrivals[int(row["id"])],
         )
-        days_of_supply = plan["days_of_supply"]
+        days_until_empty = plan["days_until_empty"]
         stockout_date = (
-            (ref_date + timedelta(days=int(math.floor(days_of_supply)))).isoformat()
-            if days_of_supply < 180
+            (ref_date + timedelta(days=int(math.floor(days_until_empty)))).isoformat()
+            if days_until_empty < 180
             else None
         )
 
@@ -295,6 +322,11 @@ def compute_abc_xyz_inventory_metrics(
                 "demand_cv": round(cv, 3),
                 **plan,
                 "projected_stockout_date": stockout_date,
+                "arrivals": [
+                    {"date": (ref_date + timedelta(days=day)).isoformat(), "days_ahead": day, "units": units}
+                    for day, units in arrivals[int(row["id"])]
+                ],
+                "overdue_qty": overdue[int(row["id"])],
                 "suggested_po_cost_vnd": plan["suggested_order_qty"] * unit_cost,
                 "inventory_value_vnd": inventory_value,
             }
@@ -327,8 +359,8 @@ def optimize_purchase_orders(
 ) -> Dict[str, Any]:
     """
     Working-capital constrained PO optimizer:
-    Prioritizes urgent SKUs by urgency multiplier * gross-margin-ROI per VND of working capital,
-    fitting full or MOQ-aligned partial replenishment lots inside the CFO's cash ceiling.
+    Goes through the SKUs once by priority (urgency, ABC class, margin) and gives each its full suggestion,
+    or as many MOQ lots as the rest of the budget allows. Another split can protect more margin.
     """
     budget = max(0, int(cash_budget_vnd))
     candidates = [s for s in enriched_skus if s["suggested_order_qty"] > 0]
