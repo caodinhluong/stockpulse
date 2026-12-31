@@ -140,7 +140,7 @@
 
 ### Đợt 2 — Hoàn thiện nghiệp vụ và kiến trúc
 
-> **Tình trạng 2026-12-31:** đã có ngày giao dự kiến (một phần 2.2) và migration (một phần 2.1).
+> **Tình trạng 2026-12-31:** xong 2.3 và 2.4; 2.2 còn bảng nhà cung cấp; 2.1 đã có migration và tách ba nhóm API; 2.7 đã tách tab đơn hàng và sổ kho. Xem [kết quả đợt 3](07-ket-qua-nang-cap-dot-3.md).
 
 | # | Hạng mục | Mục tiêu | File ảnh hưởng | Cách làm tóm tắt | Tiêu chí hoàn thành | Độ lớn | Phụ thuộc |
 |---|---|---|---|---|---|---|---|
