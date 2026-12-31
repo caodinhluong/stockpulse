@@ -1,16 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
   backtestText,
+  budgetMonths,
+  budgetText,
   canApproveOrAdmin,
   canPlanOrReceive,
   deliveryNote,
   errorText,
   fmtVND,
+  movementText,
   newKey,
   parseSse,
   poStatusBadgeClass,
   riskBadgeClass,
   roleAtLeast,
+  stillToCome,
 } from "../stockpulse-helpers";
 
 describe("StockPulse RBAC & Supply Chain UI Helpers", () => {
@@ -97,6 +101,30 @@ describe("StockPulse RBAC & Supply Chain UI Helpers", () => {
     expect(deliveryNote({ ...sku, arrivals: at(6) })).toMatchObject({ bad: true });
     expect(deliveryNote({ ...sku, days_until_empty: 0, arrivals: at(0) })).toMatchObject({ bad: false });
     expect(deliveryNote({ ...sku, overdue_qty: 40 })?.text).toContain("40 units are overdue");
+  });
+
+  it("lists what is still to come of an order", () => {
+    const line = (sku_id: number, ordered_qty: number, received_qty: number) => ({
+      sku_id, sku_code: `S${sku_id}`, ordered_qty, received_qty,
+    });
+    expect(stillToCome([line(1, 40, 15), line(2, 10, 10), line(3, 5, 0)])).toEqual([
+      { sku_id: 1, sku_code: "S1", received_qty: 25, already_received_qty: 15 },
+      { sku_id: 3, sku_code: "S3", received_qty: 5, already_received_qty: 0 },
+    ]);
+  });
+
+  it("describes a month's budget and a stock movement", () => {
+    const month = { limit_vnd: 100_000_000, approved_vnd: 60_000_000, remaining_vnd: 40_000_000 };
+    expect(budgetText(month)).toBe("60.0M ₫ approved of 100.0M ₫, 40.0M ₫ left");
+    expect(budgetText({ ...month, remaining_vnd: -5_000_000 })).toContain("5.0M ₫ over the limit");
+    expect(budgetText({ ...month, limit_vnd: 0, remaining_vnd: 0 })).toContain("of 0 ₫, 0 ₫ left");
+    expect(budgetText({ limit_vnd: null, approved_vnd: 0, remaining_vnd: null })).toBe("0 ₫ approved, no limit set");
+    const months = ["2027-03", "2027-01", "2026-12", "2026-11", "2026-10", "2026-09"].map((month) => ({ month }));
+    expect(budgetMonths({ current_month: "2026-12", months }).map((m) => m.month)).toEqual([
+      "2026-12", "2027-01", "2027-03", "2026-11", "2026-10", "2026-09",
+    ]);
+    expect(movementText("STOCK_COUNT")).toBe("Counted");
+    expect(movementText("SOMETHING_NEW")).toBe("SOMETHING_NEW");
   });
 
   it("makes a new key every time", () => {

@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 import psycopg
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.budgets import router as budgets
 from app.business_day import business_timezone, business_today
 from app.db import DEMO_USERS, auto_seed_enabled, get_conn, init_db, seed_demo_data
 from app.engine.analytics import daily_series
@@ -33,6 +34,7 @@ from app.engine.simulator import simulate_supply_shock
 from app.login_limiter import LoginLimiter
 from app.purchase_orders import router as purchase_orders
 from app.shared import MAX_QTY, MAX_VND, broadcaster, load_analytics, record_audit, record_movement, require_auth
+from app.stock import router as stock
 
 login_limiter = LoginLimiter()
 
@@ -58,7 +60,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="StockPulse — Inventory Intelligence, ABC-XYZ & Time-Series Forecasting API",
-    version="2.2.0",
+    version="2.3.0",
     lifespan=lifespan,
 )
 
@@ -74,11 +76,21 @@ app.add_middleware(
 )
 
 app.include_router(purchase_orders)
+app.include_router(budgets)
+app.include_router(stock)
 
 
 @app.exception_handler(psycopg.errors.CheckViolation)
 def on_check_violation(_request: Request, _err: Exception) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": "This would make a stock quantity negative."})
+
+
+@app.exception_handler(psycopg.DataError)
+@app.exception_handler(UnicodeEncodeError)
+def on_unstorable_text(_request: Request, err: Exception) -> JSONResponse:
+    if isinstance(err, psycopg.DataError) and err.sqlstate:
+        raise err  # From the database, so not a matter of what was typed
+    return JSONResponse(status_code=422, content={"detail": "The text contains a character that cannot be stored."})
 
 
 @app.exception_handler(psycopg.errors.NumericValueOutOfRange)
@@ -165,7 +177,7 @@ def health() -> Dict[str, Any]:
 
     return {
         "status": "ok",
-        "version": "2.2.0",
+        "version": "2.3.0",
         "business_date": business_today().isoformat(),
         "demo_mode": auto_seed_enabled() and bool(demo_ok["ok"]),
         "database": "connected",

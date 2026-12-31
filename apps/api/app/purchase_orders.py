@@ -5,23 +5,25 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, timedelta
 import hashlib
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field, field_validator
 
+from app.budgets import check_budget
 from app.business_day import business_today
 from app.db import get_conn
 from app.engine.analytics import optimize_purchase_orders
 from app.engine.auth import AuthClaims
 from app.engine.csv_export import export_purchase_orders_csv
-from app.shared import MAX_QTY, analytics, broadcaster, load_analytics, record_audit, record_movement, require_auth
+from app.shared import MAX_QTY, Reason, analytics, broadcaster, load_analytics, record_audit, record_movement, require_auth
 
 router = APIRouter()
 
 MAX_ARRIVAL_DAYS = 2 * 365
+ON_ITS_WAY = ("APPROVED", "PARTIALLY_RECEIVED")
 
 
 class OptimizePORequest(BaseModel):
@@ -55,6 +57,33 @@ class ExpectedArrivalRequest(BaseModel):
         return value
 
 
+class ReceivedLine(BaseModel):
+    sku_id: int
+    received_qty: int = Field(..., gt=0, le=MAX_QTY)
+    # What had arrived before this delivery. If it has changed, someone has recorded a delivery meanwhile,
+    # or this very request is being repeated.
+    already_received_qty: int = Field(..., ge=0)
+
+
+class ReceiveRequest(BaseModel):
+    items: List[ReceivedLine] = Field(..., min_length=1, max_length=10_000)
+
+    @field_validator("items")
+    @classmethod
+    def _one_line_per_sku(cls, value: List[ReceivedLine]) -> List[ReceivedLine]:
+        if len({line.sku_id for line in value}) != len(value):
+            raise ValueError("a SKU appears twice; send one quantity per SKU")
+        return value
+
+
+class RejectRequest(BaseModel):
+    reason: Reason
+
+
+class CancelRequest(BaseModel):
+    reason: str = Field(default="", max_length=500)
+
+
 def _fetch_po_list() -> List[Dict[str, Any]]:
     with get_conn() as conn:
         pos = conn.execute(
@@ -73,6 +102,7 @@ def _fetch_po_list() -> List[Dict[str, Any]]:
                 "sku_code": it["sku_code"],
                 "sku_name": it["sku_name"],
                 "ordered_qty": int(it["ordered_qty"]),
+                "received_qty": int(it["received_qty"]),
                 "unit_cost_vnd": int(it["unit_cost_vnd"]),
                 "subtotal_vnd": int(it["subtotal_vnd"]),
             }
@@ -87,6 +117,7 @@ def _fetch_po_list() -> List[Dict[str, Any]]:
                 "supplier_name": po["supplier_name"],
                 "status": po["status"],
                 "total_units": int(po["total_units"]),
+                "received_units": sum(it["received_qty"] for it in by_po[int(po["id"])]),
                 "total_cost_vnd": int(po["total_cost_vnd"]),
                 "notes": po["notes"],
                 "created_by": po["created_by"],
@@ -98,6 +129,8 @@ def _fetch_po_list() -> List[Dict[str, Any]]:
                 ),
                 "received_at": po["received_at"].isoformat() if po["received_at"] else None,
                 "cancelled_at": po["cancelled_at"].isoformat() if po["cancelled_at"] else None,
+                "closed_by": po["closed_by"],
+                "close_reason": po["close_reason"],
                 "items": by_po[int(po["id"])],
             }
         )
@@ -322,21 +355,59 @@ def commit_purchase_orders(
     return result
 
 
+def _lock_order(conn: Any, po_id: int, action: str, allowed: Sequence[str]) -> Dict[str, Any]:
+    po = conn.execute("SELECT * FROM purchase_orders WHERE id = %s FOR UPDATE", (po_id,)).fetchone()
+    if not po:
+        raise HTTPException(status_code=404, detail=f"Purchase order {po_id} not found.")
+    if po["status"] not in allowed:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot {action} PO {po['po_code']} in status {po['status']} (expected {' or '.join(allowed)}).",
+        )
+    return po
+
+
+def _lock_lines(conn: Any, po_id: int) -> List[Dict[str, Any]]:
+    """The lines of an order that is locked already, with their SKUs locked in id order."""
+    lines = conn.execute(
+        """
+        SELECT id, sku_id, sku_code, received_qty, ordered_qty - received_qty AS open_qty
+        FROM purchase_order_items WHERE po_id = %s ORDER BY sku_id ASC
+        """,
+        (po_id,),
+    ).fetchall()
+    conn.execute(
+        "SELECT id FROM skus WHERE id = ANY(%s) ORDER BY id ASC FOR UPDATE",
+        (sorted({int(line["sku_id"]) for line in lines}),),
+    )
+    return lines
+
+
+def _close_order(conn: Any, actor: AuthClaims, po: Dict[str, Any], status: str, reason: str) -> int:
+    """Ends an order without the units that have not arrived, and returns how many that are."""
+    movement = "PO_REJECTED" if status == "REJECTED" else "PO_CANCELLED"
+    released = 0
+    for line in _lock_lines(conn, po["id"]):
+        qty = int(line["open_qty"])
+        if not qty:
+            continue
+        released += qty
+        conn.execute("UPDATE skus SET on_order_qty = on_order_qty - %s WHERE id = %s", (qty, line["sku_id"]))
+        note = f"{status.replace('_', ' ').capitalize()} {po['po_code']}"
+        record_movement(conn, actor, line["sku_id"], movement, 0, -qty, note, po["id"])
+    conn.execute(
+        "UPDATE purchase_orders SET status = %s, cancelled_at = NOW(), closed_by = %s, close_reason = %s WHERE id = %s",
+        (status, actor.email, reason, po["id"]),
+    )
+    return released
+
+
 @router.post("/v1/po/{po_id}/approve")
 def approve_purchase_order(request: Request, po_id: int) -> Dict[str, Any]:
     actor = require_auth(request, "SUPPLY_ADMIN")
     with get_conn() as conn:
-        po = conn.execute(
-            "SELECT * FROM purchase_orders WHERE id = %s FOR UPDATE",
-            (po_id,),
-        ).fetchone()
-        if not po:
-            raise HTTPException(status_code=404, detail=f"Purchase order {po_id} not found.")
-        if po["status"] != "SUBMITTED":
-            raise HTTPException(
-                status_code=409,
-                detail=f"Cannot approve PO {po['po_code']} in status {po['status']} (expected SUBMITTED).",
-            )
+        po = _lock_order(conn, po_id, "approve", ("SUBMITTED",))
+        check_budget(conn, po)
         lead = conn.execute(
             """
             SELECT CEIL(MAX(s.lead_time_days))::int AS days
@@ -354,14 +425,10 @@ def approve_purchase_order(request: Request, po_id: int) -> Dict[str, Any]:
             """,
             (actor.email, expected, po_id),
         )
-        record_audit(
-            conn,
-            actor,
-            "PO_APPROVED",
-            po["po_code"],
-            f"CFO/Admin approved {po['po_code']} ({int(po['total_cost_vnd']):,} VND)",
-        )
         po_code = str(po["po_code"])
+        record_audit(
+            conn, actor, "PO_APPROVED", po_code, f"CFO/Admin approved {po_code} ({int(po['total_cost_vnd']):,} VND)"
+        )
 
     broadcaster.publish("PO_APPROVED", f"Approved {po_code} for warehouse receipt", actor.email, po_code)
     return {
@@ -373,21 +440,27 @@ def approve_purchase_order(request: Request, po_id: int) -> Dict[str, Any]:
     }
 
 
+@router.post("/v1/po/{po_id}/reject")
+def reject_purchase_order(request: Request, po_id: int, payload: RejectRequest) -> Dict[str, Any]:
+    actor = require_auth(request, "SUPPLY_ADMIN")
+    with get_conn() as conn:
+        po = _lock_order(conn, po_id, "reject", ("SUBMITTED",))
+        _close_order(conn, actor, po, "REJECTED", payload.reason)
+        po_code = str(po["po_code"])
+        record_audit(conn, actor, "PO_REJECTED", po_code, f"Rejected {po_code}: {payload.reason}")
+
+    broadcaster.publish("PO_REJECTED", f"Rejected {po_code}: {payload.reason}", actor.email, po_code)
+    return {"po_id": po_id, "po_code": po_code, "status": "REJECTED"}
+
+
 @router.post("/v1/po/{po_id}/expected-arrival")
 def set_expected_arrival(request: Request, po_id: int, payload: ExpectedArrivalRequest) -> Dict[str, Any]:
-    """Records the date the supplier confirmed, or a delay, on an order that is on its way."""
+    """Records the date the supplier confirmed, or a delay, on an order of which something is still to come."""
     actor = require_auth(request, "PLANNER")
     new_date = payload.expected_arrival_date
     with get_conn() as conn:
-        po = conn.execute("SELECT * FROM purchase_orders WHERE id = %s FOR UPDATE", (po_id,)).fetchone()
-        if not po:
-            raise HTTPException(status_code=404, detail=f"Purchase order {po_id} not found.")
+        po = _lock_order(conn, po_id, "change the arrival date of", ON_ITS_WAY)
         po_code = str(po["po_code"])
-        if po["status"] != "APPROVED":
-            raise HTTPException(
-                status_code=409,
-                detail=f"{po_code} is {po['status']}; only an approved order has an arrival date.",
-            )
         conn.execute("UPDATE purchase_orders SET expected_arrival_date = %s WHERE id = %s", (new_date, po_id))
         record_audit(
             conn,
@@ -401,100 +474,99 @@ def set_expected_arrival(request: Request, po_id: int, payload: ExpectedArrivalR
     return {"po_id": po_id, "po_code": po_code, "expected_arrival_date": new_date.isoformat()}
 
 
+def _delivered(po_code: str, lines: List[Dict[str, Any]], payload: Optional[ReceiveRequest]) -> Dict[int, int]:
+    """The units that arrived per SKU: those listed, or without a list everything that was still to come."""
+    if payload is None:
+        return {int(line["sku_id"]): int(line["open_qty"]) for line in lines if line["open_qty"]}
+
+    by_sku = {int(line["sku_id"]): line for line in lines}
+    strangers = [it.sku_id for it in payload.items if it.sku_id not in by_sku]
+    if strangers:
+        raise HTTPException(status_code=422, detail=f"SKU ID(s) not on {po_code}: {strangers}")
+    moved = [
+        str(by_sku[it.sku_id]["sku_code"])
+        for it in payload.items
+        if it.already_received_qty != by_sku[it.sku_id]["received_qty"]
+    ]
+    if moved:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"A delivery of {po_code} has been recorded meanwhile ({', '.join(moved)}). "
+                "Nothing was saved. Check what is still to come first."
+            ),
+        )
+    too_many = [
+        f"{by_sku[it.sku_id]['sku_code']} has {by_sku[it.sku_id]['open_qty']} still to come, not {it.received_qty}"
+        for it in payload.items
+        if it.received_qty > by_sku[it.sku_id]["open_qty"]
+    ]
+    if too_many:
+        raise HTTPException(status_code=422, detail=f"{'; '.join(too_many)}.")
+    return {it.sku_id: it.received_qty for it in payload.items}
+
+
 @router.post("/v1/po/{po_id}/receive")
-def receive_purchase_order(request: Request, po_id: int) -> Dict[str, Any]:
+def receive_purchase_order(
+    request: Request, po_id: int, payload: Optional[ReceiveRequest] = None
+) -> Dict[str, Any]:
+    """Moves a delivery from on order to on hand. Without a body, everything that is still to come has arrived."""
     actor = require_auth(request, "PLANNER")
     with get_conn() as conn:
-        po = conn.execute(
-            "SELECT * FROM purchase_orders WHERE id = %s FOR UPDATE",
-            (po_id,),
-        ).fetchone()
-        if not po:
-            raise HTTPException(status_code=404, detail=f"Purchase order {po_id} not found.")
-        if po["status"] != "APPROVED":
-            raise HTTPException(
-                status_code=409,
-                detail=f"Cannot receive PO {po['po_code']} in status {po['status']} (expected APPROVED).",
-            )
-
-        items = conn.execute(
-            "SELECT sku_id, sku_code, ordered_qty FROM purchase_order_items WHERE po_id = %s ORDER BY sku_id ASC",
-            (po_id,),
-        ).fetchall()
-        sku_ids = sorted({int(it["sku_id"]) for it in items})
-        if sku_ids:
-            conn.execute("SELECT id FROM skus WHERE id = ANY(%s) ORDER BY id ASC FOR UPDATE", (sku_ids,))
-
-        received_units = 0
-        for it in items:
-            qty = int(it["ordered_qty"])
-            received_units += qty
-            conn.execute(
-                """
-                UPDATE skus
-                SET on_hand_qty = on_hand_qty + %s,
-                    on_order_qty = on_order_qty - %s
-                WHERE id = %s
-                """,
-                (qty, qty, it["sku_id"]),
-            )
-            record_movement(conn, actor, it["sku_id"], "PO_RECEIVED", qty, -qty, f"Received {po['po_code']}", po_id)
-
-        conn.execute(
-            "UPDATE purchase_orders SET status = 'RECEIVED', received_at = NOW() WHERE id = %s",
-            (po_id,),
-        )
+        po = _lock_order(conn, po_id, "receive", ON_ITS_WAY)
         po_code = str(po["po_code"])
+        lines = _lock_lines(conn, po_id)
+        delivered = _delivered(po_code, lines, payload)
+        for line in lines:
+            qty = delivered.get(int(line["sku_id"]), 0)
+            if not qty:
+                continue
+            conn.execute(
+                "UPDATE skus SET on_hand_qty = on_hand_qty + %s, on_order_qty = on_order_qty - %s WHERE id = %s",
+                (qty, qty, line["sku_id"]),
+            )
+            conn.execute(
+                "UPDATE purchase_order_items SET received_qty = received_qty + %s WHERE id = %s", (qty, line["id"])
+            )
+            record_movement(conn, actor, line["sku_id"], "PO_RECEIVED", qty, -qty, f"Received {po_code}", po_id)
+
+        units = sum(delivered.values())
+        still_open = sum(int(line["open_qty"]) for line in lines) - units
+        status = "PARTIALLY_RECEIVED" if still_open else "RECEIVED"
+        # received_at is the day of the latest delivery
+        conn.execute("UPDATE purchase_orders SET status = %s, received_at = NOW() WHERE id = %s", (status, po_id))
+        rest = f", {still_open} still to come" if still_open else ""
         record_audit(
             conn,
             actor,
             "PO_RECEIVED",
             po_code,
-            f"Received goods for {po_code}: +{received_units} units transferred from on-order to on-hand",
+            f"Received goods for {po_code}: +{units} units transferred from on-order to on-hand{rest}",
         )
 
-    broadcaster.publish("PO_RECEIVED", f"Received {po_code} (+{received_units} units on-hand)", actor.email, po_code)
-    return {"po_id": po_id, "po_code": po_code, "status": "RECEIVED", "received_units": received_units}
+    broadcaster.publish("PO_RECEIVED", f"Received {po_code} (+{units} units on-hand{rest})", actor.email, po_code)
+    return {
+        "po_id": po_id,
+        "po_code": po_code,
+        "status": status,
+        "received_units": units,
+        "open_units": still_open,
+    }
 
 
 @router.post("/v1/po/{po_id}/cancel")
-def cancel_purchase_order(request: Request, po_id: int) -> Dict[str, Any]:
+def cancel_purchase_order(request: Request, po_id: int, payload: Optional[CancelRequest] = None) -> Dict[str, Any]:
+    """Cancels what is still to come. Goods that have arrived stay, and the order is then CLOSED_SHORT."""
     actor = require_auth(request, "SUPPLY_ADMIN")
+    reason = payload.reason.strip() if payload else ""
     with get_conn() as conn:
-        po = conn.execute(
-            "SELECT * FROM purchase_orders WHERE id = %s FOR UPDATE",
-            (po_id,),
-        ).fetchone()
-        if not po:
-            raise HTTPException(status_code=404, detail=f"Purchase order {po_id} not found.")
-        if po["status"] not in ("SUBMITTED", "APPROVED"):
-            raise HTTPException(
-                status_code=409,
-                detail=f"Cannot cancel PO {po['po_code']} in status {po['status']}.",
-            )
-
-        items = conn.execute(
-            "SELECT sku_id, ordered_qty FROM purchase_order_items WHERE po_id = %s ORDER BY sku_id ASC",
-            (po_id,),
-        ).fetchall()
-        sku_ids = sorted({int(it["sku_id"]) for it in items})
-        if sku_ids:
-            conn.execute("SELECT id FROM skus WHERE id = ANY(%s) ORDER BY id ASC FOR UPDATE", (sku_ids,))
-
-        for it in items:
-            qty = int(it["ordered_qty"])
-            conn.execute(
-                "UPDATE skus SET on_order_qty = on_order_qty - %s WHERE id = %s",
-                (qty, it["sku_id"]),
-            )
-            record_movement(conn, actor, it["sku_id"], "PO_CANCELLED", 0, -qty, f"Cancelled {po['po_code']}", po_id)
-
-        conn.execute(
-            "UPDATE purchase_orders SET status = 'CANCELLED', cancelled_at = NOW() WHERE id = %s",
-            (po_id,),
-        )
+        po = _lock_order(conn, po_id, "cancel", ("SUBMITTED", *ON_ITS_WAY))
+        status = "CLOSED_SHORT" if po["status"] == "PARTIALLY_RECEIVED" else "CANCELLED"
+        released = _close_order(conn, actor, po, status, reason)
         po_code = str(po["po_code"])
-        record_audit(conn, actor, "PO_CANCELLED", po_code, f"Cancelled {po_code} and released on-order reservation")
+        done = f"Closed {po_code} short" if status == "CLOSED_SHORT" else f"Cancelled {po_code}"
+        because = f": {reason}" if reason else ""
+        record_audit(conn, actor, f"PO_{status}", po_code, f"{done}, {released} units are not coming{because}")
 
-    broadcaster.publish("PO_CANCELLED", f"Cancelled {po_code}", actor.email, po_code)
-    return {"po_id": po_id, "po_code": po_code, "status": "CANCELLED"}
+    broadcaster.publish(f"PO_{status}", f"{done}{because}", actor.email, po_code)
+    return {"po_id": po_id, "po_code": po_code, "status": status, "released_units": released}

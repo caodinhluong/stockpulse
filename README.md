@@ -28,8 +28,11 @@ Instead of naive "low stock < 10" alerts, StockPulse runs **ABC-XYZ Pareto & vol
    - Replenishment counts stock on hand **and on order**, so a plan that has been ordered is not suggested again. `POST /v1/po/optimize` spreads a budget over the suggestions by priority (urgency, ABC class, margin), in whole MOQ lots.
    - An approved order has an **expected arrival date**: the supplier's usual lead time, until someone enters the confirmed date (`POST /v1/po/{id}/expected-arrival`). `STOCKOUT_IMMINENT` means the shelf runs out before a new order could arrive, counting only deliveries that come in time. An overdue delivery is not counted on until it gets a new date.
    - `POST /v1/po/commit` always states its budget and refuses an order that exceeds it, breaks an MOQ lot, or was planned before someone else ordered the same SKUs. With an `Idempotency-Key` header, repeating a request returns the first answer instead of ordering twice.
+   - An order can **arrive in parts**: `POST /v1/po/{id}/receive` takes the quantities of one delivery, and the rest stays on order. What is not coming any more is cancelled, and the order is then `CLOSED_SHORT`. Orders that should not be placed are rejected with a reason.
+   - **Monthly budgets** (`/v1/budgets`) limit what can be approved. Two approvals at the same time cannot both take the last of a budget.
+   - Every SKU has a **stock ledger** (`GET /v1/skus/{id}/movements`). A stock count (`POST /v1/skus/{id}/count`) corrects the stock and records why. Enter the sales made before the count first, because sales entered later are deducted from it. `GET /v1/stock/check` compares stock, ledger and open orders.
    - A sales record is **the total of one day**: sending it again or correcting it moves stock by the difference only. `inventory_movements` always adds up to the stock of a SKU.
-   - `POST /v1/po/commit`, `/approve`, `/receive`, and `/cancel` enforce strictly ordered row locks (`ORDER BY id FOR UPDATE`) and PostgreSQL `po_code_seq` sequences — guaranteeing **zero double-receipt inventory inflation** and **zero deadlocks** under concurrent storms.
+   - `POST /v1/po/commit`, `/approve`, `/reject`, `/receive`, and `/cancel` enforce strictly ordered row locks (`ORDER BY id FOR UPDATE`) and PostgreSQL `po_code_seq` sequences — guaranteeing **zero double-receipt inventory inflation** and **zero deadlocks** under concurrent storms.
    - Pure-Python PBKDF2-HMAC-SHA256 + HS256 JWT enforces **`VIEWER` < `PLANNER` < `SUPPLY_ADMIN`** separation, RFC 4180 formula-safe CSV exports (`/v1/skus/export.csv`, `/v1/po/export.csv`), governance `audit_logs`, and real-time **SSE** updates (`/v1/events/stream`).
 
 ---
@@ -74,8 +77,8 @@ Their passwords are public, so they only work while demo data is on (`AUTO_SEED=
 
 | Role | Email | Password | Capabilities |
 | :--- | :--- | :--- | :--- |
-| **`SUPPLY_ADMIN`** (CFO / VP Supply) | `admin@stockpulse.dev` | `Admin@2026` | Full access: SKU creation (API), PO commit, CFO approval, goods receipt, cancellation, Governance Audit Trail |
-| **`PLANNER`** (Supply Planner) | `planner@stockpulse.dev` | `Planner@2026` | POS sales ingestion, PO optimization & commit, approved PO warehouse receipt, Shock Simulator |
+| **`SUPPLY_ADMIN`** (CFO / VP Supply) | `admin@stockpulse.dev` | `Admin@2026` | Full access: SKU creation (API), PO commit, CFO approval or rejection, monthly budgets, goods receipt, cancellation, stock counts, Governance Audit Trail |
+| **`PLANNER`** (Supply Planner) | `planner@stockpulse.dev` | `Planner@2026` | POS sales ingestion, PO optimization & commit, approved PO warehouse receipt, stock counts, Shock Simulator |
 | **`VIEWER`** (Executive Read-Only) | `viewer@stockpulse.dev` | `Viewer@2026` | Read-only analytics, ECharts forecasts, Shock Simulator, CSV exports (mutations return `403`) |
 
 ### Without Demo Data
@@ -96,7 +99,13 @@ The command asks for the password (at least 12 characters). SKUs are registered 
 
 The API is published without TLS on port 8086. Put a reverse proxy with HTTPS in front of it before using it over a network, and start uvicorn with `--forwarded-allow-ips` set to that proxy so that sign-in limits see the real addresses.
 
+### Upgrading from 2.2
+
+The first start adds what has arrived per order line (everything, for orders already received), the reason an order ended, and monthly budgets. No month has a limit until someone sets one. API clients: an order can also be `PARTIALLY_RECEIVED`, `REJECTED` or `CLOSED_SHORT`, and the order CSV has three new last columns.
+
 ### Upgrading from 2.1
+
+This step comes on top of the one above.
 
 The first start adds `expected_arrival_date` to `purchase_orders` and gives orders already approved the usual lead time from their approval. Check those dates: ones in the past show as overdue. API clients: in a forecast, `p50` is now `expected`, `p10` and `p90` are closer together, and `p10`, `p90`, backtest figures and the `units_sold` of unreported days can be `null`. The order CSV has a new last column, and lines end with CRLF.
 
@@ -117,8 +126,8 @@ These steps come on top of the ones above.
 | Layer | Suite | What it covers |
 | :--- | :--- | :--- |
 | **1. Backend unit + coverage** | `test_engine.py`, `test_login_limiter.py` | 44 tests, 99% of `app/engine`: hand-calculated safety stock and order quantities, gaps in the data, forecasts, simulator, tokens, sign-in limits |
-| **2. Web unit + types + build** | `stockpulse.test.ts`, `tsc`, `vite build` | 8 tests |
-| **3. Integration on TimescaleDB** | `test_integration.py`, `test_write_safety.py` | 57 tests: roles, PO lifecycle, arrival dates, budget and MOQ rules, repeated and simultaneous requests, day totals, upgrades from 2.0 and 2.1, access rules, live events |
+| **2. Web unit + types + build** | `stockpulse.test.ts`, `tsc`, `vite build` | 10 tests |
+| **3. Integration on TimescaleDB** | `test_integration.py`, `test_write_safety.py`, `test_purchasing.py` | 85 tests: roles, PO lifecycle, partial deliveries, arrival dates, monthly budgets, MOQ rules, stock ledger and counts, repeated and simultaneous requests, day totals, upgrades from 2.0, 2.1 and 2.2, access rules, live events |
 | **4. Races** | `test_stress.py` | 3 tests: 10 receipts of one PO, 12 overlapping sales batches, 10 commits |
 | **5. Browser journeys** | `stockpulse.e2e.ts` | 4 journeys in real Chromium on a new demo database |
 

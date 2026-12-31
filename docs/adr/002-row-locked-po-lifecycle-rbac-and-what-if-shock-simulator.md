@@ -1,8 +1,8 @@
 # ADR-002: Row-Locked Purchase Order Lifecycle, 3-Tier RBAC, & What-If Supply Shock Simulator
 
 - **Status:** Accepted
-- **Date:** 2026-12-25; statements that did not match the code corrected on 2026-12-30
-- **Scope:** `apps/api/app/main.py`, `apps/api/app/engine/auth.py`, `apps/api/app/engine/simulator.py`, `apps/api/app/events.py`
+- **Date:** 2026-12-25; statements that did not match the code corrected on 2026-12-30; partial deliveries, rejection and closing short: see ADR-005
+- **Scope:** `apps/api/app/purchase_orders.py`, `apps/api/app/engine/auth.py`, `apps/api/app/engine/simulator.py`, `apps/api/app/events.py`
 
 ## Context
 
@@ -21,4 +21,4 @@ StockPulse MVP calculated optimal working-capital Purchase Orders in memory (`PO
 ## Consequences
 
 - Verified zero inventory inflation under 10-way concurrent PO receipt storms (`1` HTTP `200`, `9` HTTP `409`) and zero deadlocks under 12-way multi-SKU batch sales & 10-way PO commit storms (`tests/test_stress.py`).
-- Changes are recorded in `audit_logs` (readable by `SUPPLY_ADMIN`) and `inventory_movements` (in the database only; no endpoint reads it yet). RFC 4180 formula-safe CSV exports (`/v1/skus/export.csv`, `/v1/po/export.csv`).
+- Changes are recorded in `audit_logs` (readable by `SUPPLY_ADMIN`) and `inventory_movements` (shown per SKU since ADR-005). RFC 4180 formula-safe CSV exports (`/v1/skus/export.csv`, `/v1/po/export.csv`).

@@ -4,25 +4,23 @@ import {
   BarChart3,
   Boxes,
   Calculator,
-  CheckCircle2,
   ClipboardList,
   Download,
-  PackageCheck,
   PackageX,
   Send,
   TrendingUp,
-  XCircle,
   Zap,
 } from "lucide-react";
 import AuthGate from "./components/AuthGate";
 import ForecastChart from "./components/ForecastChart";
+import OrdersTab, { type Run } from "./components/OrdersTab";
+import StockLedger, { StockCheck } from "./components/StockLedger";
 import {
   ApiError,
-  approvePO,
-  cancelPO,
   clearSession,
   downloadCsv,
   fetchAuditLogs,
+  fetchBudgets,
   fetchHealth,
   fetchMe,
   fetchOverview,
@@ -34,13 +32,12 @@ import {
   newCommit,
   onSessionExpired,
   optimizePO,
-  receivePO,
-  setExpectedArrival,
   sendCommit,
   simulateShock,
   streamEvents,
   type AuditLogDTO,
   type AuthSession,
+  type BudgetsResponse,
   type CommitAttempt,
   type ForecastResponse,
   type OverviewResponse,
@@ -53,7 +50,6 @@ import {
   canPlanOrReceive,
   deliveryNote,
   plus,
-  poStatusBadgeClass,
   riskBadgeClass,
 } from "./lib/stockpulse-helpers";
 
@@ -72,6 +68,7 @@ export default function App() {
   // An order that got no answer: it may or may not have gone through
   const [unanswered, setUnanswered] = useState<CommitAttempt | null>(null);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrderDTO[]>([]);
+  const [budgets, setBudgets] = useState<BudgetsResponse | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogDTO[]>([]);
 
   // Quick daily sale ingest state
@@ -103,10 +100,11 @@ export default function App() {
     if (!session) return;
     const seq = ++refreshSeqRef.current;
     try {
-      const [ov, pos, plan] = await Promise.all([
+      const [ov, pos, plan, months] = await Promise.all([
         fetchOverview(cellFilter),
         fetchPurchaseOrders(),
         optimizePO(budgetM * 1_000_000),
+        fetchBudgets(),
       ]);
       if (seq !== refreshSeqRef.current) return;
       if (loadFailedRef.current) setBanner(null);
@@ -114,6 +112,7 @@ export default function App() {
       setOverview(ov);
       setPurchaseOrders(pos);
       setPoPlan(plan);
+      setBudgets(months);
       if (ov.skus.length > 0) {
         setSelectedSkuId((prev) =>
           prev && ov.skus.some((s) => s.id === prev) ? prev : ov.skus[0].id
@@ -208,6 +207,7 @@ export default function App() {
     setOverview(null);
     setForecast(null);
     setPurchaseOrders([]);
+    setBudgets(null);
     setAuditLogs([]);
     setShockResult(null);
     setUnanswered(null);
@@ -273,68 +273,18 @@ export default function App() {
     }
   };
 
-  const handleApprovePO = async (poId: number) => {
+  const run: Run = async (action) => {
     setBusy(true);
     setBanner(null);
     try {
-      const res = await approvePO(poId);
-      setBanner({
-        kind: "ok",
-        text: `CFO/Admin approved ${res.po_code}. It is expected on ${res.expected_arrival_date}.`,
-      });
+      setBanner({ kind: "ok", text: await action() });
       await refreshAll();
+      return true;
     } catch (err) {
-      setBanner({ kind: "err", text: err instanceof Error ? err.message : "Approve failed" });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSetArrival = async (e: React.FormEvent<HTMLFormElement>, poId: number) => {
-    e.preventDefault();
-    const date = String(new FormData(e.currentTarget).get("date"));
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await setExpectedArrival(poId, date);
-      setBanner({ kind: "ok", text: `${res.po_code} is now expected on ${res.expected_arrival_date}.` });
-      await refreshAll();
-    } catch (err) {
-      setBanner({ kind: "err", text: err instanceof Error ? err.message : "Changing the date failed" });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleReceivePO = async (poId: number) => {
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await receivePO(poId);
-      setBanner({
-        kind: "ok",
-        text: `Received goods for ${res.po_code}: +${res.received_units} units moved from on-order to on-hand!`,
-      });
-      await refreshAll();
-    } catch (err) {
-      setBanner({ kind: "err", text: err instanceof Error ? err.message : "Receive failed" });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCancelPO = async (poId: number) => {
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await cancelPO(poId);
-      setBanner({
-        kind: "ok",
-        text: `Cancelled ${res.po_code} and released reserved on-order inventory.`,
-      });
-      await refreshAll();
-    } catch (err) {
-      setBanner({ kind: "err", text: err instanceof Error ? err.message : "Cancel failed" });
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : "The request failed" });
+      // Refused because something has changed: show how it is now
+      if (err instanceof ApiError && err.status === 409) await refreshAll();
+      return false;
     } finally {
       setBusy(false);
     }
@@ -801,6 +751,8 @@ export default function App() {
                       </form>
                     )}
                   </div>
+
+                  <StockLedger sku={forecast.sku} busy={busy} canPlan={canPlan} run={run} />
                 </div>
               ) : (
                 <div className="rounded-2xl border border-dashed border-slate-800 p-12 text-center text-xs text-slate-400">
@@ -961,147 +913,15 @@ export default function App() {
 
         {/* TAB 3: Persisted Row-Locked PO Pipeline & Warehouse Receipt */}
         {activeTab === "orders" && (
-          <div className="space-y-4">
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-              <h2 className="text-sm font-bold text-white">
-                Persisted Purchase Order Pipeline (Row-Locked Approval &amp; Goods Receipt)
-              </h2>
-              <p className="mt-1 text-xs text-slate-400">
-                Lifecycle: <strong>SUBMITTED</strong> → <strong>APPROVED</strong> (CFO/Supply
-                Admin) → <strong>RECEIVED</strong> (Planner transfers on-order qty into on-hand
-                stock atomically via <code>SELECT ... FOR UPDATE</code>).
-              </p>
-
-              <div data-testid="po-pipeline-list" className="mt-4 space-y-3">
-                {purchaseOrders.map((po) => (
-                  <div
-                    key={po.id}
-                    data-testid={`po-card-${po.po_code}`}
-                    className="rounded-xl border border-slate-800 bg-slate-950/70 p-4"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-sm font-bold text-emerald-300">
-                            {po.po_code}
-                          </span>
-                          <span
-                            data-testid={`po-status-${po.po_code}`}
-                            className={`rounded border px-2 py-0.5 text-[10px] font-bold ${poStatusBadgeClass(
-                              po.status
-                            )}`}
-                          >
-                            {po.status}
-                          </span>
-                          <span className="text-xs font-semibold text-white">
-                            {po.supplier_name}
-                          </span>
-                        </div>
-                        <div className="mt-1 text-[11px] text-slate-400">
-                          {po.total_units} units • <strong>{fmtVND(po.total_cost_vnd)}</strong> •
-                          Created by {po.created_by}
-                          {po.approved_by ? ` • Approved by ${po.approved_by}` : ""}
-                        </div>
-                        {po.status === "APPROVED" && (
-                          <form
-                            // A new date from the server replaces what the field holds
-                            key={po.expected_arrival_date}
-                            onSubmit={(e) => handleSetArrival(e, po.id)}
-                            className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-300"
-                          >
-                            <span data-testid={`po-arrival-${po.po_code}`}>
-                              Expected <strong>{po.expected_arrival_date ?? "(no date)"}</strong>
-                              {po.expected_arrival_date &&
-                                overview &&
-                                po.expected_arrival_date < overview.business_date && (
-                                  <strong className="ml-1 text-rose-300">OVERDUE</strong>
-                                )}
-                            </span>
-                            {canPlan && (
-                              <>
-                                <input
-                                  type="date"
-                                  name="date"
-                                  required
-                                  aria-label={`New arrival date of ${po.po_code}`}
-                                  data-testid={`input-arrival-${po.po_code}`}
-                                  min={overview?.business_date}
-                                  defaultValue={po.expected_arrival_date ?? ""}
-                                  className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-white [color-scheme:dark]"
-                                />
-                                <button
-                                  type="submit"
-                                  data-testid={`btn-arrival-${po.po_code}`}
-                                  disabled={busy}
-                                  className="rounded-lg border border-slate-700 px-2 py-1 font-semibold hover:bg-slate-800 disabled:opacity-50"
-                                >
-                                  Change Date
-                                </button>
-                              </>
-                            )}
-                          </form>
-                        )}
-                        {po.notes && (
-                          <div className="mt-1 text-[11px] text-slate-500">{po.notes}</div>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        {po.status === "SUBMITTED" && isAdmin && (
-                          <button
-                            type="button"
-                            data-testid={`btn-approve-${po.po_code}`}
-                            disabled={busy}
-                            onClick={() => handleApprovePO(po.id)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-sky-500 disabled:opacity-50"
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                            Approve PO
-                          </button>
-                        )}
-                        {po.status === "APPROVED" && canPlan && (
-                          <button
-                            type="button"
-                            data-testid={`btn-receive-${po.po_code}`}
-                            disabled={busy}
-                            onClick={() => handleReceivePO(po.id)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
-                          >
-                            <PackageCheck className="h-3.5 w-3.5" />
-                            Receive Goods (+On-Hand)
-                          </button>
-                        )}
-                        {(po.status === "SUBMITTED" || po.status === "APPROVED") && isAdmin && (
-                          <button
-                            type="button"
-                            data-testid={`btn-cancel-${po.po_code}`}
-                            disabled={busy}
-                            onClick={() => handleCancelPO(po.id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
-                          >
-                            <XCircle className="h-3.5 w-3.5" />
-                            Cancel
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="mt-3 flex flex-wrap gap-2 border-t border-slate-800 pt-2.5 text-[11px]">
-                      {po.items.map((it) => (
-                        <span
-                          key={it.id}
-                          className="rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-slate-300"
-                        >
-                          <strong className="font-mono text-emerald-300">{it.sku_code}</strong> ×{" "}
-                          {it.ordered_qty} ({fmtVND(it.subtotal_vnd)})
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
+          <OrdersTab
+            orders={purchaseOrders}
+            budgets={budgets}
+            businessDate={overview?.business_date}
+            busy={busy}
+            canPlan={canPlan}
+            isAdmin={isAdmin}
+            run={run}
+          />
         )}
 
         {/* TAB 4: What-If Supply Shock Simulator & Governance Audit Trail */}
@@ -1228,6 +1048,7 @@ export default function App() {
             {/* Governance Audit Trail (Supply Admin Only) */}
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
               <h3 className="text-sm font-bold text-white">Governance Audit Trail</h3>
+              <StockCheck version={overview} />
               {!isAdmin ? (
                 <p className="mt-2 text-xs text-slate-400">
                   Governance audit logs require SUPPLY_ADMIN privileges.

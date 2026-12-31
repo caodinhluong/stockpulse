@@ -425,6 +425,7 @@ def reset_and_reseed() -> None:
             """
             TRUNCATE TABLE
                 audit_logs,
+                budgets,
                 idempotency_keys,
                 inventory_movements,
                 purchase_order_items,

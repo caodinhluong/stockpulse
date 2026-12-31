@@ -522,16 +522,33 @@ def test_plan_longer_than_a_page_can_be_committed(client):
     assert _commit(client, headers, cash_budget_vnd=BIG_BUDGET, items=items).status_code == 201
 
 
-def _back_to_release_2_0(conn):
+def _back_to_release_2_2(conn):
+    conn.execute("DELETE FROM schema_migrations WHERE name LIKE '003%'")
+    conn.execute("DROP TABLE budgets")
+    conn.execute("DROP INDEX idx_inventory_movements_sku")
+    conn.execute("ALTER TABLE inventory_movements DROP CONSTRAINT inventory_movements_type_check")
+    conn.execute("ALTER TABLE purchase_order_items DROP COLUMN received_qty")
+    conn.execute("ALTER TABLE purchase_orders DROP COLUMN closed_by, DROP COLUMN close_reason, DROP CONSTRAINT purchase_orders_status_check")
+    conn.execute(
+        "ALTER TABLE purchase_orders ADD CONSTRAINT purchase_orders_status_check "
+        "CHECK (status IN ('SUBMITTED', 'APPROVED', 'RECEIVED', 'CANCELLED'))"
+    )
+
+
+def _back_to_release_2_1(conn):
+    _back_to_release_2_2(conn)
     conn.execute("DROP TABLE schema_migrations")
-    conn.execute("ALTER TABLE sales_daily DROP COLUMN units_deducted")
     conn.execute("ALTER TABLE purchase_orders DROP COLUMN expected_arrival_date")
+
+
+def _back_to_release_2_0(conn):
+    _back_to_release_2_1(conn)
+    conn.execute("ALTER TABLE sales_daily DROP COLUMN units_deducted")
 
 
 def test_upgrade_dates_the_orders_already_on_their_way():
     with get_conn() as conn:
-        conn.execute("DROP TABLE schema_migrations")
-        conn.execute("ALTER TABLE purchase_orders DROP COLUMN expected_arrival_date")
+        _back_to_release_2_1(conn)
         conn.execute("UPDATE purchase_orders SET approved_at = '2026-12-19 20:00+00'")
         conn.execute("UPDATE purchase_orders SET status = 'CANCELLED' WHERE id = 2")
     init_db()
@@ -543,8 +560,7 @@ def test_upgrade_dates_the_orders_already_on_their_way():
 def test_each_migration_runs_once_even_when_two_processes_start_together():
     files = sorted(f.name for f in MIGRATIONS.glob("*.sql"))
     with get_conn() as conn:
-        conn.execute("DELETE FROM schema_migrations WHERE name <> %s", (files[0],))
-        conn.execute("ALTER TABLE purchase_orders DROP COLUMN expected_arrival_date")
+        _back_to_release_2_1(conn)
     _at_once(4, lambda _i: init_db())
     with get_conn() as conn:
         assert [r["name"] for r in conn.execute("SELECT name FROM schema_migrations ORDER BY name")] == files
@@ -601,6 +617,9 @@ def test_upgrade_brings_the_ledger_in_line_and_knows_what_was_deducted():
     assert _row("SELECT SUM(units_deducted) AS n FROM sales_daily")["n"] == 12
     with TestClient(app) as client:
         headers = _signed_in(client)
+        # The balance the ledger opened with was written last, but counts first
+        moves = client.get("/v1/skus/1/movements", headers=headers).json()["movements"]
+        assert {m["movement_type"]: m["on_hand_after"] for m in moves} == {"OPENING_BALANCE": 165, "SALE_DEDUCTION": 153}
         assert client.post("/v1/sales/ingest", headers=headers, json=_sale(1, 12)).status_code == 201
         assert _stock(1)[0] == 153
         assert client.post("/v1/sales/ingest", headers=headers, json=_sale(1, 10)).status_code == 201

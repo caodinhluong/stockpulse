@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Annotated, Any, Dict, Optional
 
 from fastapi import HTTPException, Request
+from pydantic import StringConstraints
 
 from app.business_day import business_today
 from app.db import DEMO_USERS, auto_seed_enabled, get_conn
@@ -16,6 +17,9 @@ broadcaster = EventBroadcaster()
 
 MAX_QTY = 1_000_000
 MAX_VND = 1_000_000_000_000
+
+# Why something was done, for whoever reads the history later
+Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=500)]
 
 
 def require_auth(request: Request, min_role: str = "VIEWER") -> AuthClaims:
@@ -72,9 +76,10 @@ def analytics(conn: Any) -> Dict[str, Any]:
     ).fetchall()
     deliveries = conn.execute(
         """
-        SELECT i.sku_id, i.ordered_qty, po.expected_arrival_date
+        SELECT i.sku_id, i.ordered_qty - i.received_qty AS ordered_qty, po.expected_arrival_date
         FROM purchase_order_items i JOIN purchase_orders po ON po.id = i.po_id
-        WHERE po.status = 'APPROVED' AND po.expected_arrival_date IS NOT NULL
+        WHERE po.status IN ('APPROVED', 'PARTIALLY_RECEIVED') AND i.received_qty < i.ordered_qty
+          AND po.expected_arrival_date IS NOT NULL
         """
     ).fetchall()
     return compute_abc_xyz_inventory_metrics(skus, sales, business_today(), deliveries)
