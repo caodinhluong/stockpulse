@@ -2,7 +2,7 @@
 
 - **Ngày phân tích**: 2026-12-26
 - **Commit đã phân tích**: `39a4d0e`
-- **Tình trạng:** các mục dưới đây mô tả bản 2.0 tại commit trên. Những gì đã sửa nằm trong [báo cáo 05](05-ket-qua-nang-cap-dot-1.md).
+- **Tình trạng:** các mục dưới đây mô tả bản 2.0 tại commit trên. Những gì đã sửa nằm trong báo cáo [05](05-ket-qua-nang-cap-dot-1.md) và [06](06-ket-qua-nang-cap-dot-2.md).
 - **Phạm vi đọc**: toàn bộ mã nguồn, test, cấu hình, CI và tài liệu trong repo (khoảng 5.200 dòng, không tính lockfile).
 
 ## Dự án giải bài toán gì, cho ai
@@ -43,3 +43,4 @@ StockPulse là công cụ phân tích tồn kho và lập đơn mua hàng cho m�
 | [03 — Công nghệ](03-cong-nghe.md) | Bảng công nghệ và phiên bản, đánh giá cách dùng, phụ thuộc thừa, chiến lược test và kết quả chạy thật, CI, biến môi trường |
 | [04 — Đánh giá và lộ trình nâng cấp](04-danh-gia-va-lo-trinh-nang-cap.md) | Đối chiếu README ↔ mã (32 dòng), 36 lỗi/rủi ro có mã, 13 khoản nợ kỹ thuật, lộ trình 3 đợt, 5 việc làm trước |
 | [05 — Kết quả nâng cấp đợt 1](05-ket-qua-nang-cap-dot-1.md) | Đề xuất đặt hàng, doanh số theo ngày, đặt hàng và nhập doanh số an toàn, bảo mật tối thiểu (bản 2.1.0) |
+| [06 — Kết quả nâng cấp đợt 2](06-ket-qua-nang-cap-dot-2.md) | Dải dự báo đã đo, ngày giao dự kiến, nâng cấp dữ liệu có đánh số (bản 2.2.0) |
