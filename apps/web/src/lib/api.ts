@@ -130,6 +130,7 @@ export interface PurchaseOrderItemDTO {
   sku_code: string;
   sku_name: string;
   ordered_qty: number;
+  received_qty: number;
   unit_cost_vnd: number;
   subtotal_vnd: number;
 }
@@ -138,8 +139,17 @@ export interface PurchaseOrderDTO {
   id: number;
   po_code: string;
   supplier_name: string;
-  status: "SUBMITTED" | "APPROVED" | "RECEIVED" | "CANCELLED";
+  status:
+    | "SUBMITTED"
+    | "APPROVED"
+    | "PARTIALLY_RECEIVED"
+    | "RECEIVED"
+    | "REJECTED"
+    | "CANCELLED"
+    /** Part of it arrived, and the rest was cancelled. */
+    | "CLOSED_SHORT";
   total_units: number;
+  received_units: number;
   total_cost_vnd: number;
   notes: string;
   created_by: string;
@@ -147,9 +157,43 @@ export interface PurchaseOrderDTO {
   created_at: string;
   approved_at: string | null;
   expected_arrival_date: string | null;
+  /** The latest delivery. */
   received_at: string | null;
+  /** When it was rejected, cancelled or closed short, by whom and why. */
   cancelled_at: string | null;
+  closed_by: string | null;
+  close_reason: string;
   items: PurchaseOrderItemDTO[];
+}
+
+export interface BudgetsResponse {
+  current_month: string;
+  awaiting_approval_vnd: number;
+  /** Newest first. limit_vnd and remaining_vnd are null in a month without a limit. */
+  months: Array<{
+    month: string;
+    limit_vnd: number | null;
+    approved_vnd: number;
+    remaining_vnd: number | null;
+  }>;
+}
+
+export interface MovementDTO {
+  id: number;
+  movement_type: string;
+  delta_on_hand: number;
+  delta_on_order: number;
+  on_hand_after: number;
+  on_order_after: number;
+  po_code: string | null;
+  actor_email: string;
+  notes: string;
+  created_at: string;
+}
+
+export interface StockCheckResponse {
+  skus_checked: number;
+  differences: Array<{ sku_code: string }>;
 }
 
 export interface ShockSimulationResponse {
@@ -308,6 +352,12 @@ async function apiFetch<T>(
   return res.json() as Promise<T>;
 }
 
+const postJson = (body: unknown): RequestInit => ({
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
 export async function loginWithPassword(email: string, password: string): Promise<AuthSession> {
   const data = await apiFetch<AuthSession>(
     "/v1/auth/login",
@@ -386,16 +436,42 @@ export const setExpectedArrival = (poId: number, date: string) =>
     body: JSON.stringify({ expected_arrival_date: date }),
   });
 
-export const receivePO = (poId: number) =>
-  apiFetch<{ po_id: number; po_code: string; status: string; received_units: number }>(
+export const rejectPO = (poId: number, reason: string) =>
+  apiFetch<{ po_code: string }>(`/v1/po/${poId}/reject`, postJson({ reason }));
+
+/** already_received_qty is what the page showed, so that the same delivery cannot be recorded twice. */
+export const receivePO = (
+  poId: number,
+  items: Array<{ sku_id: number; received_qty: number; already_received_qty: number }>
+) =>
+  apiFetch<{ po_code: string; received_units: number; open_units: number }>(
     `/v1/po/${poId}/receive`,
-    { method: "POST" }
+    postJson({ items })
   );
 
-export const cancelPO = (poId: number) =>
-  apiFetch<{ po_id: number; po_code: string; status: string }>(`/v1/po/${poId}/cancel`, {
-    method: "POST",
-  });
+/** Cancels what is still to come. */
+export const cancelPO = (poId: number, reason: string) =>
+  apiFetch<{ po_code: string; status: PurchaseOrderDTO["status"]; released_units: number }>(
+    `/v1/po/${poId}/cancel`,
+    postJson({ reason })
+  );
+
+export const fetchBudgets = () => apiFetch<BudgetsResponse>("/v1/budgets");
+
+export const setBudget = (month: string, limitVnd: number | null) =>
+  apiFetch<{ month: string }>("/v1/budgets", postJson({ month, limit_vnd: limitVnd }));
+
+export const fetchMovements = (skuId: number, beforeId?: number) =>
+  apiFetch<{ movements: MovementDTO[]; next_before_id: number | null }>(
+    `/v1/skus/${skuId}/movements?limit=10${beforeId ? `&before_id=${beforeId}` : ""}`
+  );
+
+export const countStock = (
+  skuId: number,
+  count: { counted_qty: number; on_hand_qty: number; reason: string }
+) => apiFetch<{ sku_code: string; on_hand_qty: number; change: number }>(`/v1/skus/${skuId}/count`, postJson(count));
+
+export const checkStock = () => apiFetch<StockCheckResponse>("/v1/stock/check");
 
 export const ingestSale = (payload: {
   sku_id: number;

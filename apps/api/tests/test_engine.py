@@ -624,9 +624,12 @@ def test_csv_escape_and_exports():
                 "created_at": "2026-12-25T00:00:00+00:00",
                 "received_at": None,
                 "expected_arrival_date": "2027-01-03",
+                "received_units": 15,
+                "closed_by": None,
+                "close_reason": "=1+1, really",
             }
         ]
     )
     assert "po_code,supplier_name,status,total_units" in po_csv
     assert "PO-2026-0001,KeyCraft Taiwan,APPROVED,40,44800000" in po_csv
-    assert po_csv.endswith("+00:00,,2027-01-03\r\n") and sku_csv.count("\r\n") == sku_csv.count("\n") == 2
+    assert po_csv.endswith("+00:00,,2027-01-03,15,,\"'=1+1, really\"\r\n") and sku_csv.count("\r\n") == sku_csv.count("\n") == 2

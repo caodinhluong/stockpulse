@@ -77,7 +77,7 @@ jobs:
 
       - name: Layer 3 - Real TimescaleDB Integration Suite
         working-directory: apps/api
-        run: pytest tests/test_integration.py tests/test_write_safety.py -v
+        run: pytest tests/test_integration.py tests/test_write_safety.py tests/test_purchasing.py -v
 
       - name: Layer 4 - High-Concurrency Row-Lock & Hypertable Stress Suite
         working-directory: apps/api

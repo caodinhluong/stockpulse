@@ -22,17 +22,19 @@ Under a finite working-capital budget $B$, `optimize_purchase_orders` prioritize
 
 The order-up-to level is $\bar{D} \cdot (L + 30) + SS$, compared with stock on hand plus on order. An order is suggested when that position is at or below the reorder point, or covers no more than $L + 10$ days. $\bar{D}$ blends 45% of the 180-day average with 55% of the 30-day average. `replenishment()` in `analytics.py` is the only place with these rules; the shock simulator calls it with changed inputs.
 
-The risk looks at time instead: $on\_hand / \bar{D}$ days of cover, extended by each approved order that arrives before the shelf is empty, or today. `STOCKOUT_IMMINENT` means that this is no more than $L$ days. An unapproved order cannot help, as it would arrive after $L$ days at best, and an overdue one is left out until someone enters a new date.
+The risk looks at time instead: $on\_hand / \bar{D}$ days of cover, extended by what is still to come of each approved order that arrives before the shelf is empty, or today. `STOCKOUT_IMMINENT` means that this is no more than $L$ days. An unapproved order cannot help, as it would arrive after $L$ days at best, and an overdue one is left out until someone enters a new date.
 
 ## 4. Writes
 
 | Operation | Locks, in this order | Guarantee |
 | :--- | :--- | :--- |
 | Commit | idempotency key, then SKUs by id | Planned and checked under the lock; the same key never orders twice |
-| Approve, receive, cancel, change the arrival date | purchase order, then SKUs by id if stock changes | One status change; stock cannot go below zero |
+| Approve | purchase order, then the budget of the month | The orders approved in a month stay within its budget |
+| Receive, reject, cancel, change the arrival date | purchase order, then SKUs by id if stock changes | One status change, and a delivery counts once: it states what had arrived before; stock cannot go below zero |
+| Stock count | SKU | Refused if stock has moved since it was compared with the count |
 | Sales | SKUs by id | Stock moves by the new total minus what was already deducted for that day (`sales_daily.units_deducted`) |
 
-Every change of `on_hand_qty` or `on_order_qty` writes an `inventory_movements` row in the same transaction, so the movements of a SKU add up to its stock. The sign-in limiter and the event broadcaster live in memory: run one API process.
+Every change of `on_hand_qty` or `on_order_qty` writes an `inventory_movements` row in the same transaction, so the movements of a SKU add up to its stock. What is on order also equals the units still to come of all open orders. `GET /v1/stock/check` compares the three. The sign-in limiter and the event broadcaster live in memory: run one API process.
 
 ## 5. Schema Changes
 

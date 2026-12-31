@@ -53,8 +53,22 @@ test.describe.serial("StockPulse Full-Stack Supply Chain Console (Real Chromium 
     await expect(page.getByTestId("btn-commit-po")).toHaveCount(0);
     await page.getByTestId("tab-orders").click();
 
-    // Approve seeded SUBMITTED PO-2026-0002
+    // This month's budget does not cover PO-2026-0002 (33M on top of the 44.8M already approved)
     await expect(page.getByTestId("po-status-PO-2026-0002")).toHaveText("SUBMITTED");
+    await page.getByTestId("input-budget-millions").fill("50");
+    await page.getByTestId("btn-set-budget").click();
+    await expect(page.getByTestId("budget-months")).toContainText("44.8M ₫ approved of 50.0M ₫, 5.2M ₫ left");
+    // Clicking once more does not take the limit away
+    await page.getByTestId("btn-set-budget").click();
+    await expect(page.getByTestId("budget-months")).toContainText("of 50.0M ₫");
+    await page.getByTestId("btn-approve-PO-2026-0002").click();
+    await expect(page.getByTestId("status-banner")).toContainText("only 5,200,000 VND of the 50,000,000 VND budget");
+    await expect(page.getByTestId("po-status-PO-2026-0002")).toHaveText("SUBMITTED");
+
+    // With more budget it can be approved
+    await page.getByTestId("input-budget-millions").fill("100");
+    await page.getByTestId("btn-set-budget").click();
+    await expect(page.getByTestId("budget-months")).toContainText("55.2M ₫ left");
     await page.getByTestId("btn-approve-PO-2026-0002").click();
     await expect(page.getByTestId("po-status-PO-2026-0002")).toHaveText("APPROVED");
 
@@ -71,14 +85,34 @@ test.describe.serial("StockPulse Full-Stack Supply Chain Console (Real Chromium 
     await expect(page.getByTestId("sku-delivery-SKU-HM-003")).toHaveText(`Next delivery ${inDays(2)} (+20)`);
     await page.getByTestId("tab-orders").click();
 
-    // Receive seeded APPROVED PO-2026-0001 (+40 units into SKU-PC-004: 320 -> 360)
+    // Receive seeded APPROVED PO-2026-0001 in two deliveries (15 and 25 units into SKU-PC-004: 320 -> 360)
     await expect(page.getByTestId("po-status-PO-2026-0001")).toHaveText("APPROVED");
+    await page.getByTestId("btn-partial-PO-2026-0001").click();
+    await expect(page.getByTestId("input-received-SKU-PC-004")).toHaveValue("40");
+    await page.getByTestId("input-received-SKU-PC-004").fill("15");
+    await page.getByTestId("btn-save-delivery-PO-2026-0001").click();
+    await expect(page.getByTestId("status-banner")).toContainText("+15 units moved from on-order to on-hand, 25 still to come");
+    await expect(page.getByTestId("po-status-PO-2026-0001")).toHaveText("PARTIALLY RECEIVED");
+    await expect(page.getByTestId("po-line-PO-2026-0001-SKU-PC-004")).toContainText("15 arrived");
     await page.getByTestId("btn-receive-PO-2026-0001").click();
     await expect(page.getByTestId("po-status-PO-2026-0001")).toHaveText("RECEIVED");
 
     // Verify SKU-PC-004 on-hand incremented to 360 on forecast tab
     await page.getByTestId("tab-forecast").click();
     await expect(page.getByTestId("sku-stock-SKU-PC-004")).toContainText("On-hand 360");
+
+    // The ledger shows both deliveries, and a count corrects the stock
+    await page.getByTestId("sku-card-SKU-PC-004").click();
+    const newest = page.getByTestId("ledger-table").locator("tbody tr").first();
+    await expect(newest).toContainText("+25 → 360");
+    await page.getByTestId("input-counted").fill("358");
+    await page.getByTestId("input-count-reason").fill("Two damaged");
+    await page.getByTestId("btn-count").click();
+    await expect(page.getByTestId("status-banner")).toContainText("SKU-PC-004 has 358 on hand (-2)");
+    await expect(newest).toContainText("Counted Two damaged");
+    await expect(page.getByTestId("ledger-table")).toContainText("Received PO-2026-0001");
+    await expect(newest).toContainText("-2 → 358");
+    await expect(page.getByTestId("sku-stock-SKU-PC-004")).toContainText("On-hand 358");
   });
 
   test("3. What-If Supply Shock Simulator & Governance Audit Trail verification", async ({
@@ -95,6 +129,8 @@ test.describe.serial("StockPulse Full-Stack Supply Chain Console (Real Chromium 
     const cashDelta = await page.getByTestId("shock-cash-delta").textContent();
     expect((cashDelta ?? "").trim().length).toBeGreaterThan(2);
 
+    await expect(page.getByTestId("stock-check")).toContainText("agree for all 12 SKUs");
+
     // Governance audit trail records mutations from Journey 2
     const auditText = await page.getByTestId("audit-log-list").textContent();
     expect(auditText).toContain("SALES_INGESTED");
@@ -110,10 +146,13 @@ test.describe.serial("StockPulse Full-Stack Supply Chain Console (Real Chromium 
     await page.getByTestId("demo-login-admin").click();
     await expect(page.getByTestId("active-role")).toHaveText("SUPPLY_ADMIN");
 
-    // Free some SKUs to order again: cancel one of the orders made before
+    // Free some SKUs to order again: reject one of the orders made before, with a reason
     await page.getByTestId("tab-orders").click();
-    await page.locator('[data-testid^="btn-cancel-PO-"]').first().click();
-    await expect(page.getByTestId("status-banner")).toContainText("Cancelled");
+    await page.locator('[data-testid^="btn-reject-PO-"]').first().click();
+    await page.locator('[data-testid^="input-reason-PO-"]').fill("Ordered too much");
+    await page.locator('[data-testid^="btn-confirm-PO-"]').click();
+    await expect(page.getByTestId("status-banner")).toContainText("Rejected PO-");
+    await expect(page.locator('[data-testid^="po-closed-PO-"]').first()).toContainText("admin@stockpulse.dev: Ordered too much");
 
     // The server handles the first attempt, but its answer never arrives
     const keys: string[] = [];

@@ -39,7 +39,7 @@ test-db: env
 	docker compose exec -T timescaledb sh -c 'psql -U "$$POSTGRES_USER" -d stockpulse_test -c "" 2>/dev/null || createdb -U "$$POSTGRES_USER" stockpulse_test'
 
 test-integration: test-db
-	cd apps/api && DATABASE_URL=$(TEST_DATABASE_URL) pytest tests/test_integration.py tests/test_write_safety.py -v
+	cd apps/api && DATABASE_URL=$(TEST_DATABASE_URL) pytest tests/test_integration.py tests/test_write_safety.py tests/test_purchasing.py -v
 
 test-stress: test-db
 	cd apps/api && DATABASE_URL=$(TEST_DATABASE_URL) pytest tests/test_stress.py -v
