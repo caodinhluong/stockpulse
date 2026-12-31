@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe.serial("StockPulse v2.0 Full-Stack Supply Chain Console (Real Chromium + FastAPI + TimescaleDB)", () => {
+test.describe.serial("StockPulse Full-Stack Supply Chain Console (Real Chromium + FastAPI + TimescaleDB)", () => {
   test("1. RBAC AuthGate enforcement: VIEWER read-only vs SUPPLY_ADMIN + LIVE SSE", async ({
     page,
   }) => {
@@ -57,6 +57,19 @@ test.describe.serial("StockPulse v2.0 Full-Stack Supply Chain Console (Real Chro
     await expect(page.getByTestId("po-status-PO-2026-0002")).toHaveText("SUBMITTED");
     await page.getByTestId("btn-approve-PO-2026-0002").click();
     await expect(page.getByTestId("po-status-PO-2026-0002")).toHaveText("APPROVED");
+
+    // It gets the usual lead time (14 days); the supplier then confirms the day after tomorrow
+    const arrival = page.getByTestId("input-arrival-PO-2026-0002");
+    const today = (await arrival.getAttribute("min"))!;
+    const inDays = (n: number) => new Date(Date.parse(today) + n * 86_400_000).toISOString().slice(0, 10);
+    await expect(arrival).toHaveValue(inDays(14));
+    await arrival.fill(inDays(2));
+    await page.getByTestId("btn-arrival-PO-2026-0002").click();
+    await expect(page.getByTestId("status-banner")).toContainText(`now expected on ${inDays(2)}`);
+    await expect(page.getByTestId("po-arrival-PO-2026-0002")).toHaveText(`Expected ${inDays(2)}`);
+    await page.getByTestId("tab-forecast").click();
+    await expect(page.getByTestId("sku-delivery-SKU-HM-003")).toHaveText(`Next delivery ${inDays(2)} (+20)`);
+    await page.getByTestId("tab-orders").click();
 
     // Receive seeded APPROVED PO-2026-0001 (+40 units into SKU-PC-004: 320 -> 360)
     await expect(page.getByTestId("po-status-PO-2026-0001")).toHaveText("APPROVED");

@@ -45,6 +45,7 @@ MAX_QTY = 1_000_000
 MAX_VND = 1_000_000_000_000
 # Older days no longer count towards anything; a date this far back is a typing error.
 MAX_SALE_AGE_DAYS = 3 * 365
+MAX_ARRIVAL_DAYS = 2 * 365
 
 
 @asynccontextmanager
@@ -64,8 +65,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="StockPulse v2.0 — Inventory Intelligence, ABC-XYZ & Time-Series Forecasting API",
-    version="2.1.0",
+    title="StockPulse — Inventory Intelligence, ABC-XYZ & Time-Series Forecasting API",
+    version="2.2.0",
     lifespan=lifespan,
 )
 
@@ -130,6 +131,18 @@ class CommitPORequest(BaseModel):
     cash_budget_vnd: int = Field(..., ge=0)
     items: Optional[List[CommitPOItem]] = Field(default=None, min_length=1, max_length=10_000)
     notes: str = ""
+
+
+class ExpectedArrivalRequest(BaseModel):
+    expected_arrival_date: date
+
+    @field_validator("expected_arrival_date")
+    @classmethod
+    def _still_to_come(cls, value: date) -> date:
+        today = business_today()
+        if not today <= value <= today + timedelta(days=MAX_ARRIVAL_DAYS):
+            raise ValueError(f"must be from today ({today.isoformat()}) to {MAX_ARRIVAL_DAYS} days ahead")
+        return value
 
 
 class SaleIngestRequest(BaseModel):
@@ -223,7 +236,14 @@ def _analytics(conn: Any) -> Dict[str, Any]:
     sales = conn.execute(
         "SELECT sale_date, sku_id, units_sold FROM sales_daily ORDER BY sale_date ASC"
     ).fetchall()
-    return compute_abc_xyz_inventory_metrics(skus, sales, business_today())
+    deliveries = conn.execute(
+        """
+        SELECT i.sku_id, i.ordered_qty, po.expected_arrival_date
+        FROM purchase_order_items i JOIN purchase_orders po ON po.id = i.po_id
+        WHERE po.status = 'APPROVED' AND po.expected_arrival_date IS NOT NULL
+        """
+    ).fetchall()
+    return compute_abc_xyz_inventory_metrics(skus, sales, business_today(), deliveries)
 
 
 def _load_all_analytics() -> Dict[str, Any]:
@@ -269,6 +289,9 @@ def _fetch_po_list() -> List[Dict[str, Any]]:
                 "approved_by": po["approved_by"],
                 "created_at": po["created_at"].isoformat() if po["created_at"] else None,
                 "approved_at": po["approved_at"].isoformat() if po["approved_at"] else None,
+                "expected_arrival_date": (
+                    po["expected_arrival_date"].isoformat() if po["expected_arrival_date"] else None
+                ),
                 "received_at": po["received_at"].isoformat() if po["received_at"] else None,
                 "cancelled_at": po["cancelled_at"].isoformat() if po["cancelled_at"] else None,
                 "items": by_po[int(po["id"])],
@@ -299,7 +322,7 @@ def health() -> Dict[str, Any]:
 
     return {
         "status": "ok",
-        "version": "2.1.0",
+        "version": "2.2.0",
         "business_date": business_today().isoformat(),
         "demo_mode": auto_seed_enabled() and bool(demo_ok["ok"]),
         "database": "connected",
@@ -466,12 +489,17 @@ def get_sku_forecast(
         date.fromisoformat(analytics["summary"]["sales_as_of"]),
         listed["created_at"].astimezone(business_timezone()).date() if listed else None,
     )
-    fc = forecast_sku_demand(dates, qtys, horizon=horizon)
+    # Stock on hand is what is there now, so the forecast starts today even if the last sales are not in yet
+    unreported = [dates[-1] + timedelta(days=i) for i in range(1, (business_today() - dates[-1]).days)]
+    fc = forecast_sku_demand(dates, qtys, horizon=horizon, skip_days=len(unreported))
 
     projected_inv: List[Dict[str, Any]] = []
     running_stock = float(sku_metric["on_hand_qty"])
+    arrivals = list(sku_metric["arrivals"])
     for pt in fc["points"]:
-        running_stock = max(0.0, round(running_stock - float(pt["p50"]), 1))
+        while arrivals and arrivals[0]["date"] <= pt["date"]:
+            running_stock += arrivals.pop(0)["units"]
+        running_stock = max(0.0, round(running_stock - float(pt["expected"]), 1))
         projected_inv.append({"date": pt["date"], "projected_on_hand": running_stock})
 
     return {
@@ -479,7 +507,8 @@ def get_sku_forecast(
         "history": [
             {"date": d.isoformat(), "units_sold": int(q)}
             for d, q in list(zip(dates, qtys))[-90:]
-        ],
+        ]
+        + [{"date": d.isoformat(), "units_sold": None} for d in unreported],
         "forecast": fc,
         "inventory_projection": projected_inv,
     }
@@ -723,13 +752,22 @@ def approve_purchase_order(request: Request, po_id: int) -> Dict[str, Any]:
                 status_code=409,
                 detail=f"Cannot approve PO {po['po_code']} in status {po['status']} (expected SUBMITTED).",
             )
+        lead = conn.execute(
+            """
+            SELECT CEIL(MAX(s.lead_time_days))::int AS days
+            FROM purchase_order_items i JOIN skus s ON s.id = i.sku_id WHERE i.po_id = %s
+            """,
+            (po_id,),
+        ).fetchone()
+        # The supplier's usual lead time, until someone enters the date the supplier confirms
+        expected = business_today() + timedelta(days=lead["days"] or 0)
         conn.execute(
             """
             UPDATE purchase_orders
-            SET status = 'APPROVED', approved_by = %s, approved_at = NOW()
+            SET status = 'APPROVED', approved_by = %s, approved_at = NOW(), expected_arrival_date = %s
             WHERE id = %s
             """,
-            (actor.email, po_id),
+            (actor.email, expected, po_id),
         )
         _record_audit(
             conn,
@@ -741,7 +779,41 @@ def approve_purchase_order(request: Request, po_id: int) -> Dict[str, Any]:
         po_code = str(po["po_code"])
 
     broadcaster.publish("PO_APPROVED", f"Approved {po_code} for warehouse receipt", actor.email, po_code)
-    return {"po_id": po_id, "po_code": po_code, "status": "APPROVED", "approved_by": actor.email}
+    return {
+        "po_id": po_id,
+        "po_code": po_code,
+        "status": "APPROVED",
+        "approved_by": actor.email,
+        "expected_arrival_date": expected.isoformat(),
+    }
+
+
+@app.post("/v1/po/{po_id}/expected-arrival")
+def set_expected_arrival(request: Request, po_id: int, payload: ExpectedArrivalRequest) -> Dict[str, Any]:
+    """Records the date the supplier confirmed, or a delay, on an order that is on its way."""
+    actor = _require_auth(request, "PLANNER")
+    new_date = payload.expected_arrival_date
+    with get_conn() as conn:
+        po = conn.execute("SELECT * FROM purchase_orders WHERE id = %s FOR UPDATE", (po_id,)).fetchone()
+        if not po:
+            raise HTTPException(status_code=404, detail=f"Purchase order {po_id} not found.")
+        po_code = str(po["po_code"])
+        if po["status"] != "APPROVED":
+            raise HTTPException(
+                status_code=409,
+                detail=f"{po_code} is {po['status']}; only an approved order has an arrival date.",
+            )
+        conn.execute("UPDATE purchase_orders SET expected_arrival_date = %s WHERE id = %s", (new_date, po_id))
+        _record_audit(
+            conn,
+            actor,
+            "PO_RESCHEDULED",
+            po_code,
+            f"Expected arrival of {po_code}: {po['expected_arrival_date'] or 'not set'} -> {new_date}",
+        )
+
+    broadcaster.publish("PO_RESCHEDULED", f"{po_code} is now expected on {new_date}", actor.email, po_code)
+    return {"po_id": po_id, "po_code": po_code, "expected_arrival_date": new_date.isoformat()}
 
 
 @app.post("/v1/po/{po_id}/receive")

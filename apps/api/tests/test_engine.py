@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import math
+import random
 
 import pytest
 
@@ -78,7 +79,7 @@ def test_holt_winters_seasonal_accuracy_and_intervals():
     assert float(fc["wape_pct"]) < 12.0
     assert len(fc["points"]) == 30
     for pt in fc["points"]:
-        assert pt["p10"] <= pt["p50"] <= pt["p90"]
+        assert pt["p10"] <= pt["expected"] <= pt["p90"]
 
 
 def test_holt_winters_short_series_fallback():
@@ -86,7 +87,10 @@ def test_holt_winters_short_series_fallback():
     dates = [start + timedelta(days=i) for i in range(8)]
     qtys = [5.0, 6.0, 4.0, 5.0, 7.0, 5.0, 6.0, 5.0]
     fc = forecast_sku_demand(dates, qtys, horizon=7)
-    assert fc["backtest_days"] == 1
+    # Too short to leave days out: no figures, rather than zeros that look like a perfect score
+    assert fc["backtest_days"] == 0
+    assert fc["wape_pct"] is fc["mae_units"] is fc["backtest_forecast_units"] is None
+    assert {(p["p10"], p["p90"]) for p in fc["points"]} == {(None, None)}
     assert len(fc["points"]) == 7
     assert float(fc["avg_daily_forecast"]) > 0
 
@@ -105,6 +109,91 @@ def test_croston_sba_triggers_on_intermittent_and_all_zero():
     fc_zero = forecast_sku_demand(dates, [0.0] * 90, horizon=7)
     assert float(fc_zero["total_forecast_units"]) == 0.0
     assert len(fc_zero["points"]) == 7
+    assert fc_zero["mae_units"] == 0 and fc_zero["wape_pct"] is None
+
+
+def _forecast(qtys, horizon=30):
+    return forecast_sku_demand([date(2026, 1, 1) + timedelta(days=i) for i in range(len(qtys))], qtys, horizon)
+
+
+def test_eight_of_ten_days_fall_between_p10_and_p90():
+    # Forecast from several past dates and compare with what was sold afterwards
+    def steady(rng, day):
+        return rng.gauss((20 + 0.03 * day) * (1.22 if day % 7 >= 5 else 1.0), 3)
+
+    def volatile(rng, day):
+        return rng.gauss(8 * (2.4 if rng.random() < 0.08 else 1.0), 4)
+
+    def drifting(rng, _day):  # Harder to foresee the further ahead it is
+        level[0] = max(3.0, level[0] + rng.gauss(0, 0.5))
+        return rng.gauss(level[0], 3)
+
+    def wavy(rng, day):  # A month-long wave that the model does not know about
+        return rng.gauss(14 * (1.22 if day % 7 >= 5 else 1.0) * (1 + 0.18 * math.sin(math.tau * day / 30)), 4)
+
+    def poisson(rng, _day):  # Mean 3
+        return sum(rng.random() < 0.05 for _ in range(60))
+
+    for demand in (steady, volatile, drifting, wavy, poisson):
+        inside = days = 0
+        for seed in range(40):
+            rng = random.Random(seed)
+            level = [20.0]
+            sold = [float(max(0, round(demand(rng, day)))) for day in range(180)]
+            for origin in (60, 90, 120, 150):
+                for point, actual in zip(_forecast(sold[:origin])["points"], sold[origin:]):
+                    inside += point["p10"] <= actual <= point["p90"]
+                    days += 1
+        assert 0.75 <= inside / days <= 0.86, (demand.__name__, inside / days)
+
+
+def test_range_needs_four_weeks_and_holds_the_expected_units():
+    rng = random.Random(1)
+    sold = [float(round(rng.gauss(20, 4))) for _ in range(28)]
+    assert all(p["p10"] is p["p90"] is None for p in _forecast(sold[:27])["points"])
+    assert all(p["p10"] < p["expected"] < p["p90"] for p in _forecast(sold)["points"])
+    rare = [2.0 if i % 4 == 0 else 0.0 for i in range(28)]
+    assert _forecast(rare[:27])["points"][0]["p90"] is None and _forecast(rare)["points"][0]["p90"] == 2.0
+    # Speeding up, where every forecast so far was too low
+    assert all(p["p10"] <= p["expected"] <= p["p90"] for p in _forecast([i * i / 10 for i in range(60)])["points"])
+
+
+def test_forecast_can_start_later_than_the_day_after_the_history():
+    sold = [10.0 + i % 7 for i in range(60)]
+    days = [date(2026, 1, 1) + timedelta(days=i) for i in range(60)]
+    late = forecast_sku_demand(days, sold, horizon=7, skip_days=3)
+    assert late["points"] == forecast_sku_demand(days, sold, horizon=10)["points"][3:]
+    assert late["horizon_days"] == 7 and late["avg_daily_forecast"] == round(late["total_forecast_units"] / 7, 2)
+
+
+def test_range_of_a_sku_that_rarely_sells_is_that_of_its_past_days():
+    # Of every 20 days one sells 6, two sell 2 and the others nothing
+    sold = [6.0 if i % 20 == 0 else 2.0 if i % 20 in (7, 14) else 0.0 for i in range(180)]
+    points = _forecast(sold)["points"]
+    assert {(p["p10"], p["p90"]) for p in points} == {(0.0, 2.0)}
+    assert 0.3 < points[0]["expected"] < 0.7
+
+
+def test_backtest_compares_totals_and_leaves_out_a_meaningless_percentage():
+    steady = _forecast([10.0] * 60)
+    assert (steady["backtest_forecast_units"], steady["backtest_actual_units"]) == (140.0, 140.0)
+    assert steady["wape_pct"] == 0.0
+    # Sold every third day: the total is about right, though no single day is
+    rare = _forecast([3.0 if i % 3 == 0 else 0.0 for i in range(60)])
+    assert "Croston" in rare["model"] and rare["wape_pct"] is None
+    assert abs(rare["backtest_forecast_units"] - rare["backtest_actual_units"]) < 3
+    # Sold nothing in the tested days
+    stopped = _forecast([10.0] * 60 + [0.0] * 14)
+    assert stopped["backtest_actual_units"] == 0 and stopped["wape_pct"] is None and stopped["mae_units"] > 5
+
+
+def test_backtest_chooses_the_model_without_seeing_the_days_it_is_tested_on():
+    # 29% quiet days before the last two weeks, 43% with them
+    known = [0.0 if i % 7 in (0, 1) else 10.0 for i in range(42)]
+    fc = _forecast(known + [0.0] * 10 + [10.0] * 4)
+    assert "Croston" in fc["model"]
+    assert fc["backtest_forecast_units"] == _forecast(known, horizon=14)["total_forecast_units"]
+    assert "Holt-Winters" in _forecast(known)["model"] and fc["wape_pct"] is not None
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +263,7 @@ def test_replenishment_by_hand():
     known = dict(z=2.0, daily=10.0, daily_std=3.0, units_30d=300, lead=9.0, lead_std=2.0, moq=25)
     low = replenishment(on_hand=100, on_order=0, **known)
     assert low == {
-        "safety_stock": 44, "reorder_point": 134, "days_of_supply": 10.0,
+        "safety_stock": 44, "reorder_point": 134, "days_of_supply": 10.0, "days_until_empty": 10.0,
         "suggested_order_qty": 350,  # 434 - 100 = 334, in lots of 25
         "risk_status": "REORDER_NOW",
     }
@@ -189,6 +278,65 @@ def test_replenishment_by_hand():
     tiny = dict(z=0.0, daily=0.02, daily_std=0.0, units_30d=1, lead=10.0, lead_std=0.0, moq=25)
     assert replenishment(on_hand=1, on_order=0, **tiny)["suggested_order_qty"] == 0
     assert replenishment(on_hand=0, on_order=0, **tiny)["suggested_order_qty"] == 25
+
+
+def test_a_delivery_averts_a_stockout_only_if_it_comes_in_time():
+    # 10 a day and 60 on hand last 6 days; an order placed now would take 9
+    known = dict(z=2.0, daily=10.0, daily_std=3.0, units_30d=300, lead=9.0, lead_std=2.0, moq=25, on_hand=60)
+
+    def plan(*arrivals):
+        return replenishment(on_order=400, arrivals=arrivals, **known)
+
+    assert (plan()["risk_status"], plan()["days_until_empty"]) == ("STOCKOUT_IMMINENT", 6.0)
+    assert (plan((5, 400))["risk_status"], plan((5, 400))["days_until_empty"]) == ("HEALTHY", 46.0)
+    # Coming on the day the shelf is empty is too late, whatever its size
+    assert (plan((6, 400))["risk_status"], plan((6, 400))["days_until_empty"]) == ("STOCKOUT_IMMINENT", 6.0)
+    # What comes today refills even an empty shelf; what comes tomorrow does not
+    empty = {**known, "on_hand": 0}
+    assert replenishment(on_order=400, arrivals=[(0, 400)], **empty)["days_until_empty"] == 40.0
+    assert replenishment(on_order=400, arrivals=[(1, 400)], **empty)["risk_status"] == "STOCKOUT_IMMINENT"
+    # A small delivery bridges to the next one, or does not
+    assert plan((3, 30), (8, 370))["days_until_empty"] == 46.0
+    assert plan((3, 20), (8, 380))["days_until_empty"] == 8.0
+    # In time but too little to last until a new order would come
+    assert plan((3, 30))["risk_status"] == "STOCKOUT_IMMINENT"
+    # The dates change the risk, never the quantity
+    assert plan((5, 400))["suggested_order_qty"] == plan()["suggested_order_qty"] == 0
+
+
+def _delivery(days_from_today, units, sku_id=1):
+    return {"sku_id": sku_id, "ordered_qty": units, "expected_arrival_date": TODAY + timedelta(days=days_from_today)}
+
+
+def test_deliveries_count_from_today_and_overdue_ones_do_not():
+    sales = _sales(1, {i: 10 for i in range(180)}) + _sales(2, {i: 10 for i in range(180)})
+    skus = [_sku(1, on_hand_qty=60, on_order_qty=400), _sku(2, on_hand_qty=60)]
+
+    def first(*deliveries):
+        return compute_abc_xyz_inventory_metrics(skus, sales, TODAY, deliveries)["skus"][0]
+
+    late = first(_delivery(-1, 400))
+    assert (late["risk_status"], late["overdue_qty"], late["arrivals"]) == ("STOCKOUT_IMMINENT", 400, [])
+    assert late["projected_stockout_date"] == "2026-06-07"
+
+    result = compute_abc_xyz_inventory_metrics(skus, sales, TODAY, [_delivery(5, 300), _delivery(0, 100)])
+    one, other = result["skus"]
+    assert one["arrivals"] == [
+        {"date": "2026-06-01", "days_ahead": 0, "units": 100}, {"date": "2026-06-06", "days_ahead": 5, "units": 300},
+    ]
+    assert (one["risk_status"], one["overdue_qty"], one["projected_stockout_date"]) == ("HEALTHY", 0, "2026-07-17")
+    assert (other["risk_status"], other["arrivals"]) == ("STOCKOUT_IMMINENT", [])
+    assert result["summary"]["stockout_imminent_count"] == 1
+
+
+def test_a_shock_delays_orders_on_their_way_too():
+    sales = _sales(1, {i: 10 for i in range(180)})
+    skus = [_sku(on_hand_qty=60, on_order_qty=400, lead_time_days=8.0)]
+    base = compute_abc_xyz_inventory_metrics(skus, sales, TODAY, [_delivery(5, 400)])["skus"]
+    assert base[0]["risk_status"] == "HEALTHY"
+    assert simulate_supply_shock(base, 1.0, 1.0)["affected_skus"] == []
+    assert simulate_supply_shock(base, 1.1, 1.0)["impact"]["delta_stockout_imminent"] == 0  # Day 5.5 of 6
+    assert simulate_supply_shock(base, 1.3, 1.0)["impact"]["delta_stockout_imminent"] == 1  # Day 6.5 of 6
 
 
 def test_nothing_more_is_suggested_once_the_plan_is_on_order():
@@ -314,7 +462,7 @@ def test_forecast_keeps_the_weekly_shape_when_quiet_days_are_missing():
     for point in fc["points"]:
         weekday = date.fromisoformat(point["date"]).weekday()
         expected = 0 if weekday == 2 else 20 if weekday >= 5 else 5
-        assert abs(point["p50"] - expected) < 1.5, point
+        assert abs(point["expected"] - expected) < 1.5, point
 
 
 # ---------------------------------------------------------------------------
@@ -475,8 +623,10 @@ def test_csv_escape_and_exports():
                 "approved_by": "admin@stockpulse.dev",
                 "created_at": "2026-12-25T00:00:00+00:00",
                 "received_at": None,
+                "expected_arrival_date": "2027-01-03",
             }
         ]
     )
     assert "po_code,supplier_name,status,total_units" in po_csv
     assert "PO-2026-0001,KeyCraft Taiwan,APPROVED,40,44800000" in po_csv
+    assert po_csv.endswith("+00:00,,2027-01-03\r\n") and sku_csv.count("\r\n") == sku_csv.count("\n") == 2

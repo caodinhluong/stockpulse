@@ -27,6 +27,46 @@ export function fmtVND(v: number): string {
   return `${sign}${Math.round(abs).toLocaleString("en-US")} ₫`;
 }
 
+export function plus(v: number): string {
+  return v > 0 ? "+" : "";
+}
+
+export function backtestText(fc: {
+  backtest_days: number;
+  backtest_forecast_units: number | null;
+  backtest_actual_units: number | null;
+  mae_units: number | null;
+  wape_pct: number | null;
+}): string {
+  if (!fc.backtest_days) return "Backtest: not enough history yet (5 weeks)";
+  const wape = fc.wape_pct === null ? "" : ` • WAPE: ${fc.wape_pct}%`;
+  return (
+    `Backtest, last ${fc.backtest_days} days: forecast ${fc.backtest_forecast_units}, ` +
+    `sold ${fc.backtest_actual_units} • MAE: ${fc.mae_units} u/day${wape}`
+  );
+}
+
+/** What is known about the units on order, or null if there are none. */
+export function deliveryNote(sku: {
+  on_order_qty: number;
+  overdue_qty: number;
+  arrivals: Array<{ date: string; days_ahead: number; units: number }>;
+  days_until_empty: number;
+}): { text: string; bad: boolean } | null {
+  if (sku.overdue_qty > 0) {
+    return { text: `${sku.overdue_qty} units are overdue. Enter a new arrival date on the order.`, bad: true };
+  }
+  const next = sku.arrivals[0];
+  if (next) {
+    const late = next.days_ahead > 0 && next.days_ahead >= sku.days_until_empty;
+    return {
+      text: `Next delivery ${next.date} (+${next.units})${late ? ", after the shelf is empty" : ""}`,
+      bad: late,
+    };
+  }
+  return sku.on_order_qty > 0 ? { text: "On order, no arrival date before approval", bad: false } : null;
+}
+
 /** FastAPI sends a sentence for its own errors and a list for rejected fields. */
 export function errorText(detail: unknown): string {
   if (typeof detail === "string") return detail;

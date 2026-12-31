@@ -38,6 +38,11 @@ export interface SkuMetric {
   safety_stock: number;
   reorder_point: number;
   days_of_supply: number;
+  /** Like days_of_supply, but counting the deliveries that come before the shelf is empty. */
+  days_until_empty: number;
+  arrivals: Array<{ date: string; days_ahead: number; units: number }>;
+  /** Units of approved orders whose arrival date has passed; they count for nothing until it is changed. */
+  overdue_qty: number;
   projected_stockout_date: string | null;
   suggested_order_qty: number;
   suggested_po_cost_vnd: number;
@@ -64,17 +69,23 @@ export interface OverviewResponse {
 
 export interface ForecastResponse {
   sku: SkuMetric;
-  history: Array<{ date: string; units_sold: number }>;
+  /** units_sold is null on the last days if their sales are not in yet. */
+  history: Array<{ date: string; units_sold: number | null }>;
   forecast: {
     model: string;
     horizon_days: number;
+    /** 0 if the history is too short; the figures below are then null. */
     backtest_days: number;
-    wape_pct: number;
-    mae_units: number;
+    backtest_forecast_units: number | null;
+    backtest_actual_units: number | null;
+    /** Also null when nothing was sold, and for SKUs that rarely sell. */
+    wape_pct: number | null;
+    mae_units: number | null;
     zero_demand_ratio: number;
     total_forecast_units: number;
     avg_daily_forecast: number;
-    points: Array<{ date: string; p10: number; p50: number; p90: number }>;
+    /** Starts today, or tomorrow if today's sales are in. No range with less than 4 weeks of history. */
+    points: Array<{ date: string; p10: number | null; expected: number; p90: number | null }>;
   };
   inventory_projection: Array<{ date: string; projected_on_hand: number }>;
 }
@@ -135,6 +146,7 @@ export interface PurchaseOrderDTO {
   approved_by: string | null;
   created_at: string;
   approved_at: string | null;
+  expected_arrival_date: string | null;
   received_at: string | null;
   cancelled_at: string | null;
   items: PurchaseOrderItemDTO[];
@@ -363,8 +375,15 @@ export const sendCommit = ({ body, key }: CommitAttempt) =>
   });
 
 export const approvePO = (poId: number) =>
-  apiFetch<{ po_id: number; po_code: string; status: string }>(`/v1/po/${poId}/approve`, {
+  apiFetch<{ po_id: number; po_code: string; expected_arrival_date: string }>(`/v1/po/${poId}/approve`, {
     method: "POST",
+  });
+
+export const setExpectedArrival = (poId: number, date: string) =>
+  apiFetch<{ po_code: string; expected_arrival_date: string }>(`/v1/po/${poId}/expected-arrival`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ expected_arrival_date: date }),
   });
 
 export const receivePO = (poId: number) =>
